@@ -37,13 +37,13 @@ let package = Package(
         .executable(name: "file-scan-benchmark", targets: ["FileScanBenchmark"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/groue/GRDB.swift.git", from: "7.12.0"),
+        .package(url: "https://github.com/groue/GRDB.swift.git", from: "7.12.1"),
         .package(url: "https://github.com/sindresorhus/KeyboardShortcuts", from: "3.1.0"),
         .package(url: "https://github.com/raspu/Highlightr", from: "2.3.0"),
         .package(url: "https://github.com/sindresorhus/Defaults", from: "9.0.9"),
         .package(url: "https://github.com/apple/swift-async-algorithms", from: "1.1.7"),
         .package(url: "https://github.com/gonzalezreal/swift-markdown-ui", from: "2.4.1"),
-        .package(url: "https://github.com/apple/swift-collections.git", .upToNextMinor(from: "1.7.6")),
+        .package(url: "https://github.com/apple/swift-collections.git", .upToNextMinor(from: "1.7.7")),
         .package(url: "https://github.com/pointfreeco/swift-snapshot-testing", from: "1.19.7"),
     ],
     targets: [
