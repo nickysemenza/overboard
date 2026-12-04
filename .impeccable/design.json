@@ -36,8 +36,8 @@
     "motion": [
       {
         "name": "card-entrance",
-        "value": "spring(response: 0.36, dampingFraction: 0.8)",
-        "purpose": "Native card entrance from opacity 0 and y 26; delay min(index, 8) * 0.028 seconds. Reduce Motion bypasses the entrance."
+        "value": "spring(response: 0.18, dampingFraction: 0.88)",
+        "purpose": "Native card entrance from opacity 0 and y 12 as a card joins the strip; delay min(index, 6) * 0.012 seconds. Cards keep their identity across summons, so a reopen shows them settled. Reduce Motion bypasses the entrance."
       },
       {
         "name": "card-selection",

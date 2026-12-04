@@ -47,8 +47,8 @@ struct LauncherCommitRoutingFileTests {
         )
         viewModel.query = "zzz"
         viewModel.scheduleSearch()
-        // `settle()` covers the 120 ms debounce: the secondary pass is what
-        // clears `isSearching` for this generation.
+        // `settle()` covers the debounce: the secondary pass is what clears
+        // `isSearching` for this generation.
         await viewModel.settle()
 
         #expect(viewModel.results[0] == .snippet(snippet))

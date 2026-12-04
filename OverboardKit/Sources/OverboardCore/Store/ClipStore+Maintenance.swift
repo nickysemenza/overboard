@@ -75,7 +75,7 @@ public extension ClipStore {
                 WHERE deletedAt IS NULL AND isPinned = 0 AND isSecret = 0 AND id NOT IN (
                     SELECT id FROM item
                     WHERE deletedAt IS NULL AND isPinned = 0 AND isSecret = 0
-                    ORDER BY \(Self.frecencyOrderSQL)
+                    ORDER BY \(Self.chronologicalOrderSQL)
                     LIMIT ?
                 )
                 UNION

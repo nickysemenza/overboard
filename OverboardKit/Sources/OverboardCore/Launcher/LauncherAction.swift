@@ -162,12 +162,9 @@ public enum LauncherActions {
     /// are, never on associated data (unlike app/clip/file, handled above).
     private static func staticActions(for result: LauncherResult) -> [LauncherAction] {
         switch result {
-        case .snippet:
-            // ↩ paste, ⌘↩ copy (⌥↩ is a no-op alias of ↩ for snippets).
+        case .snippet, .calculation:
+            // ↩ paste, ⌘↩ copy (⌥↩ is a no-op alias of ↩).
             [.paste, .copy]
-        case .calculation:
-            // ↩ copy, ⌘↩ paste.
-            [.copy, .paste]
         case .webSearch:
             [.search]
         case .systemSetting:

@@ -6,14 +6,47 @@ import UniformTypeIdentifiers
 // MARK: - Thumbnail / preview loading
 
 extension ItemCardView {
-    func loadThumbnailIfNeeded() async {
-        // Header tint runs for every kind, so it lives outside the switch.
-        self.headerTint = AppIconCache.shared.tint(forBundleID: self.item.sourceBundleID)
+    static let thumbnailMaxPixel = 480
+
+    // What the card draws: the media this card loaded, else what an earlier
+    // card for the same clip left in `CardMediaCache`. A re-created card (the
+    // strip after a search, a mode toggle, a lazy scroll) draws on its first
+    // frame instead of flashing a placeholder until `.task` runs. The loaded
+    // value still wins so an eviction never blanks a card that is on screen.
+
+    var thumbnail: NSImage? {
+        self.loadedThumbnail
+            ?? CardMediaCache.shared.thumbnail(for: self.item.id, maxPixel: Self.thumbnailMaxPixel)
+    }
+
+    var miniCode: NSAttributedString? {
+        guard self.showsMiniCode else { return nil }
+        return self.loadedMiniCode ?? CardMediaCache.shared.highlight(
+            for: self.item.id,
+            dark: self.colorScheme == .dark
+        )
+    }
+
+    var swatch: NSColor? {
+        self.loadedSwatch ?? CardMediaCache.shared.swatch(for: self.item.id)
+    }
+
+    /// Code clips get a syntax-highlighted card body; secrets never do.
+    private var showsMiniCode: Bool {
+        self.item.kind == .text && !self.item.isSecret && self.item.category == "code"
+    }
+
+    /// Fills in whatever media the card is still missing. Runs again whenever
+    /// the item changes, since cards now outlive a summon: a live update that
+    /// adds a link's favicon or recategorizes a clip as code lands in place.
+    func loadMedia() async {
         switch self.item.kind {
         case .image:
             await self.loadImageThumbnail()
         case .text:
-            await self.loadCodeHighlight()
+            if self.loadedMiniCode == nil {
+                await self.loadCodeHighlight()
+            }
         case .color:
             await self.loadColorSwatch()
         case .link:
@@ -24,40 +57,62 @@ extension ItemCardView {
     }
 
     private func loadImageThumbnail() async {
-        guard self.thumbnail == nil,
-              let rep = try? await store.representations(for: item.id)
-                  .first(where: { $0.uti == WellKnownUTI.png })
+        guard self.loadedThumbnail == nil else { return }
+        if let cached = self.thumbnail {
+            self.loadedThumbnail = cached
+            return
+        }
+        guard let rep = try? await store.representations(for: item.id)
+            .first(where: { $0.uti == WellKnownUTI.png })
         else { return }
         // Downsample straight off the blob file when possible so a large
         // image never fully inflates in memory just to draw a small card.
-        if let url = await store.blobURL(for: rep),
-           let cgImage = ImageDownsampler.downsampledImage(fromURL: url, maxPixel: 480)
+        let image: NSImage? = if let url = await store.blobURL(for: rep),
+                                 let cgImage = ImageDownsampler.downsampledImage(
+                                     fromURL: url, maxPixel: Self.thumbnailMaxPixel
+                                 )
         {
-            self.thumbnail = NSImage(cgImage: cgImage, size: .zero)
+            NSImage(cgImage: cgImage, size: .zero)
         } else if let data = try? await store.payload(for: rep) {
-            self.thumbnail = Self.thumbnail(from: data, maxPixel: 480)
+            Self.thumbnail(from: data, maxPixel: Self.thumbnailMaxPixel)
+        } else {
+            nil
         }
+        guard let image else { return }
+        CardMediaCache.shared.setThumbnail(image, for: self.item.id, maxPixel: Self.thumbnailMaxPixel)
+        self.loadedThumbnail = image
     }
 
-    private func loadCodeHighlight() async {
-        guard self.miniCode == nil, !self.item.isSecret,
-              self.item.category == "code",
-              let text = try? await store.plainText(for: item.id)
+    /// Highlights for the current appearance, so it also serves a light/dark
+    /// flip (see the `colorScheme` `onChange` in ItemCardView.swift).
+    func loadCodeHighlight() async {
+        guard self.showsMiniCode else { return }
+        let dark = self.colorScheme == .dark
+        if let cached = CardMediaCache.shared.highlight(for: self.item.id, dark: dark) {
+            self.loadedMiniCode = cached
+            return
+        }
+        guard let text = try? await store.plainText(for: item.id),
+              let highlighted = await CodeHighlighter.highlight(String(text.prefix(500)), dark: dark)
         else { return }
-        let capped = String(text.prefix(500))
-        self.miniCodeSource = capped
-        let highlighted = await CodeHighlighter.highlight(capped, dark: self.colorScheme == .dark)
+        CardMediaCache.shared.setHighlight(highlighted, for: self.item.id, dark: dark)
         guard !Task.isCancelled else { return }
-        self.miniCode = highlighted
+        self.loadedMiniCode = highlighted
     }
 
     private func loadColorSwatch() async {
-        guard self.swatch == nil,
-              let rep = try? await store.representations(for: item.id)
-                  .first(where: { $0.uti == WellKnownUTI.color }),
-              let data = try? await store.payload(for: rep)
+        guard self.loadedSwatch == nil else { return }
+        if let cached = self.swatch {
+            self.loadedSwatch = cached
+            return
+        }
+        guard let rep = try? await store.representations(for: item.id)
+            .first(where: { $0.uti == WellKnownUTI.color }),
+            let data = try? await store.payload(for: rep),
+            let color = try? NSKeyedUnarchiver.unarchivedObject(ofClass: NSColor.self, from: data)
         else { return }
-        self.swatch = try? NSKeyedUnarchiver.unarchivedObject(ofClass: NSColor.self, from: data)
+        CardMediaCache.shared.setSwatch(color, for: self.item.id)
+        self.loadedSwatch = color
     }
 
     /// Already-fetched bytes on the model — just decode once here instead of

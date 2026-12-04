@@ -52,34 +52,32 @@ struct QueryPlanTests {
         }
     }
 
-    /// `recent()`'s query: `WHERE deletedAt IS NULL ORDER BY <frecency>`. The
-    /// filter benefits from `item_live_recent` (observed plan: `["SCAN item
-    /// USING INDEX item_live_recent", "USE TEMP B-TREE FOR ORDER BY"]`) — but
-    /// the ORDER BY is a computed expression
-    /// (`julianday(lastUsedAt) + 0.04*min(useCount,8)`), which no plain
-    /// column index (partial or not) can satisfy, so SQLite still needs a
-    /// temp B-tree to sort. Per the plan: that's documented here rather than
-    /// "fixed" with an expression index that isn't demonstrably justified.
+    /// `recent()`'s query: `WHERE deletedAt IS NULL ORDER BY isPinned DESC,
+    /// lastUsedAt DESC`. The filter benefits from `item_live_recent`
+    /// (observed plan: `["SCAN item USING INDEX item_live_recent", "USE TEMP
+    /// B-TREE FOR ORDER BY"]`), but the order leads with `isPinned`, which no
+    /// live index covers, so SQLite still runs a top-N sort under the LIMIT.
+    /// Documented as the observed baseline, not a claim it's fixed.
     @Test func recentQueryPlan() throws {
         let queue = try makeQueue()
         for index in 0 ..< 20 {
             try self.seed(queue, id: "item-\(index)")
         }
 
-        let sql = "SELECT * FROM item WHERE deletedAt IS NULL ORDER BY \(ClipStore.frecencyOrderSQL) LIMIT ?"
+        let sql = "SELECT * FROM item WHERE deletedAt IS NULL ORDER BY \(ClipStore.chronologicalOrderSQL) LIMIT ?"
         let plan = try self.plan(queue, sql: sql, arguments: [100])
 
         #expect(plan.contains { $0.contains("USING INDEX item_live_recent") }, "plan: \(plan)")
-        // Documents the expression-sort caveat above; not a claim it's fixed.
+        // Documents the pins-first sort caveat above; not a claim it's fixed.
         #expect(plan.contains { $0.contains("TEMP B-TREE") && $0.contains("ORDER BY") }, "plan: \(plan)")
     }
 
     /// `browseHistory`'s filters-only branch (a `kind:` search with no free
     /// text): `WHERE deletedAt IS NULL AND isSecret = 0 AND kind = ? ORDER BY
-    /// lastUsedAt DESC`. Observed plan: `["SEARCH item USING INDEX
-    /// item_live_kind (kind=?)"]` — `item_live_kind`'s column order (kind,
-    /// then lastUsedAt DESC) satisfies both the filter and the sort in one
-    /// indexed search, no scan or temp sort at all.
+    /// isPinned DESC, lastUsedAt DESC`. Observed plan: `["SEARCH item USING
+    /// INDEX item_live_kind (kind=?)", "USE TEMP B-TREE FOR ORDER BY"]` — the
+    /// index narrows to the kind's live rows without a table scan; pins-first
+    /// ordering then sorts just those, as in `recentQueryPlan`.
     @Test func browseHistoryKindFilterQueryPlan() throws {
         let queue = try makeQueue()
         for index in 0 ..< 20 {
@@ -88,39 +86,30 @@ struct QueryPlanTests {
 
         let sql = """
         SELECT item.* FROM item WHERE item.deletedAt IS NULL AND item.isSecret = 0 AND item.kind = ? \
-        ORDER BY item.lastUsedAt DESC LIMIT ?
+        ORDER BY \(ClipStore.chronologicalOrderSQL) LIMIT ?
         """
         let plan = try self.plan(queue, sql: sql, arguments: ["text", 200])
 
         #expect(plan.contains { $0.contains("USING INDEX item_live_kind") }, "plan: \(plan)")
-        // No bare table scan and no separate sort step.
         #expect(!plan.contains { $0 == "SCAN item" }, "plan: \(plan)")
-        #expect(!plan.contains { $0.contains("TEMP B-TREE") }, "plan: \(plan)")
     }
 
     /// `purge`'s victim-selection query: a tombstone branch
-    /// (`deletedAt IS NOT NULL`, unioned with the live-overflow branch
-    /// (`deletedAt IS NULL AND isPinned = 0`, frecency-ordered `LIMIT`).
-    /// Observed plan: `["COMPOUND QUERY", "LEFT-MOST SUBQUERY", "SCAN item",
-    /// "UNION USING TEMP B-TREE", "SCAN item USING INDEX item_live_recent",
-    /// "LIST SUBQUERY 2", "SCAN item USING INDEX item_live_recent", "USE TEMP
-    /// B-TREE FOR LAST TERM OF ORDER BY"]`.
+    /// (`deletedAt IS NOT NULL`), unioned with the live-overflow branch
+    /// (`deletedAt IS NULL AND isPinned = 0`, chronologically ordered `LIMIT`).
+    /// Observed plan (SQLite 3.54, macOS 27): `["MERGE (UNION)", "LEFT", "SCAN
+    /// item USING INDEX sqlite_autoindex_item_1", "RIGHT", "SCAN item USING
+    /// INDEX sqlite_autoindex_item_1", "LIST SUBQUERY 2", "SCAN item USING
+    /// INDEX item_live_recent", "CREATE BLOOM FILTER"]`.
     ///
-    /// The tombstone branch (`SCAN item`, bare) stays a full table scan —
-    /// `item_live_recent`/`item_live_kind` are both `WHERE deletedAt IS
-    /// NULL` partial indexes, the opposite condition, so they can't cover
-    /// "find the tombstones" at all. That's inherent to a live-only partial
-    /// index, not something this migration was meant to fix (tombstones are
-    /// a small, transient fraction of the table between purges).
+    /// The tombstone branch can't use `item_live_recent`/`item_live_kind`:
+    /// both are `WHERE deletedAt IS NULL` partial indexes, the opposite
+    /// condition. That's inherent to a live-only partial index (tombstones
+    /// are a small, transient fraction of the table between purges).
     ///
-    /// SQLite 3.54 (macOS 27) plans the UNION differently: `MERGE (UNION)`
-    /// with both outer branches walking the primary-key autoindex (so the
-    /// merge needs no temp b-tree), and only the inner `LIMIT` subquery on
-    /// `item_live_recent`. Either shape is fine; what this test guards is
-    /// that the frecency-ordered `LIMIT` subquery — the part that scales
-    /// with history size — keeps using the partial index, so that's the
-    /// only assertion. Same expression-sort caveat as `recentQueryPlan` for
-    /// the final ORDER BY.
+    /// What this test guards is the `LIMIT` subquery, the part that scales
+    /// with history size: `isPinned = 0` fixes the order's leading key, so
+    /// `item_live_recent`'s `lastUsedAt DESC` order satisfies it with no sort.
     @Test func purgeVictimSelectionQueryPlan() throws {
         let queue = try makeQueue()
         for index in 0 ..< 20 {
@@ -134,7 +123,7 @@ struct QueryPlanTests {
         WHERE deletedAt IS NULL AND isPinned = 0 AND id NOT IN (
             SELECT id FROM item
             WHERE deletedAt IS NULL AND isPinned = 0
-            ORDER BY \(ClipStore.frecencyOrderSQL)
+            ORDER BY \(ClipStore.chronologicalOrderSQL)
             LIMIT ?
         )
         """
@@ -142,5 +131,6 @@ struct QueryPlanTests {
 
         let liveRecentScans = plan.count(where: { $0.contains("USING INDEX item_live_recent") })
         #expect(liveRecentScans >= 1, "plan: \(plan)")
+        #expect(!plan.contains { $0.contains("TEMP B-TREE") && $0.contains("ORDER BY") }, "plan: \(plan)")
     }
 }

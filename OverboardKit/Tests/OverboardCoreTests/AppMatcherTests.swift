@@ -41,11 +41,28 @@ struct AppMatcherTests {
         #expect(AppMatcher.score(query: "im", name: "Intel-MacTool") == .initials)
     }
 
-    @Test func initialsOfSplitsOnAnyNonAlphanumeric() {
+    @Test func initialsOfSplitsOnSeparatorsAndCamelCase() {
         #expect(AppMatcher.initials(of: "T3 Code (Alpha)") == "tca")
         #expect(AppMatcher.initials(of: "1Password for Safari") == "1fs")
-        #expect(AppMatcher.initials(of: "Intel-MacTool") == "im")
+        #expect(AppMatcher.initials(of: "Intel-MacTool") == "imt")
         #expect(AppMatcher.initials(of: "Safari") == "s")
+        #expect(AppMatcher.initials(of: "SublimeMerge") == "sm")
+        #expect(AppMatcher.initials(of: "XcodeBuild") == "xb")
+    }
+
+    @Test func camelCaseInitialsKeepTheSeparatorReading() {
+        #expect(AppMatcher.score(query: "sm", name: "SublimeMerge") == .initials)
+        #expect(AppMatcher.score(query: "qtp", name: "QuickTime Player") == .initials)
+        #expect(AppMatcher.score(query: "qp", name: "QuickTime Player") == .initials)
+    }
+
+    @Test func longTyposMatchBelowSubstring() {
+        #expect(AppMatcher.score(query: "salck", name: "Slack") == .typo)
+        #expect(AppMatcher.score(query: "chroem", name: "Google Chrome") == .typo)
+        // Three letters is too short for a slip to be told from another word.
+        #expect(AppMatcher.score(query: "slk", name: "Slack") == nil)
+        #expect(AppMatcher.Match.typo < .substring)
+        #expect(AppMatcher.rank(query: "salck", names: ["Safari", "Slack", "Mail"]) == [1])
     }
 
     // MARK: - Ranking

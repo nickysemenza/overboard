@@ -59,9 +59,26 @@ public enum SearchMatcher {
             self.literal = SearchMatcher.literalTerm(self.needle)
         }
 
-        /// File indexes already persist folded fields. Avoid repeated locale
-        /// folding and query tokenization for every retrieved candidate.
-        public func tier(foldedTitle name: String, foldedContext context: String) -> SearchMatch.Tier? {
+        /// For callers holding only folded text. Without the original casing
+        /// there are no CamelCase words or initials to match.
+        public func tier(foldedTitle: String, foldedContext: String) -> SearchMatch.Tier? {
+            self.tier(name: foldedTitle, context: foldedContext, raw: nil)
+        }
+
+        /// File indexes already persist folded fields, so this avoids
+        /// re-folding them for every retrieved candidate. The raw `title` and
+        /// `context` are split into CamelCase words only when a token misses
+        /// every plain word: "view" in DrawerViewModel.swift, or "dvm" as its
+        /// initials.
+        public func tier(
+            title: String, foldedTitle: String, context: String, foldedContext: String
+        ) -> SearchMatch.Tier? {
+            self.tier(name: foldedTitle, context: foldedContext, raw: (title, context))
+        }
+
+        private func tier(
+            name: String, context: String, raw: (title: String, context: String)?
+        ) -> SearchMatch.Tier? {
             guard !self.needle.isEmpty else { return .related }
             if name == self.needle || (name as NSString).deletingPathExtension == self.needle {
                 return .exact
@@ -73,17 +90,33 @@ public enum SearchMatcher {
                 return (name + " " + context).contains(literal) ? .substring : nil
             }
             guard !self.tokens.isEmpty else { return name.contains(self.needle) ? .substring : nil }
+            return self.wordsTier(name: name, context: context, raw: raw)
+        }
+
+        /// Every token must start a word, sit inside one (three or more
+        /// letters) or be a typo of one (four or more); the weakest decides.
+        private func wordsTier(
+            name: String, context: String, raw: (title: String, context: String)?
+        ) -> SearchMatch.Tier? {
             let words = (name + " " + context).split { !$0.isLetter && !$0.isNumber }.map(String.init)
+            lazy var camelWords = raw.map { SearchMatcher.words(in: $0.title + " " + $0.context) } ?? []
             var tier = SearchMatch.Tier.words
             for token in self.tokens {
                 if words.contains(where: { $0.hasPrefix(token) }) {
                     continue
                 }
+                // Only a miss pays for CamelCase splitting.
+                if camelWords.contains(where: { $0.hasPrefix(token) }) {
+                    continue
+                }
+                if self.tokens.count == 1, Self.isInitials(token, of: raw?.title) {
+                    return .words
+                }
                 if token.count >= 3, words.contains(where: { $0.contains(token) }) {
                     tier = max(tier, .substring)
                     continue
                 }
-                if token.count >= 4, words.contains(where: { SearchMatcher.isTypo(token, of: $0) }) {
+                if token.count >= 4, (words + camelWords).contains(where: { SearchMatcher.isTypo(token, of: $0) }) {
                     tier = .fuzzy
                     continue
                 }
@@ -91,14 +124,22 @@ public enum SearchMatcher {
             }
             return tier
         }
+
+        /// "dvm" for DrawerViewModel.swift: a prefix of the title's word
+        /// initials, extension excluded so "rs" doesn't find every Readme.swift.
+        private static func isInitials(_ token: String, of title: String?) -> Bool {
+            guard let title, token.count >= 2 else { return false }
+            let initials = AppMatcher.initials(of: (title as NSString).deletingPathExtension)
+            return initials.count > 1 && initials.hasPrefix(token)
+        }
     }
 
     public static func match(query: String, title: String, context: String = "",
                              includeHighlights: Bool = true) -> SearchMatch?
     {
         guard let tier = PreparedQuery(query).tier(
-            foldedTitle: AppMatcher.fold(title),
-            foldedContext: AppMatcher.fold(context)
+            title: title, foldedTitle: AppMatcher.fold(title),
+            context: context, foldedContext: AppMatcher.fold(context)
         ) else { return nil }
         return SearchMatch(tier: tier, highlights: includeHighlights ? self.highlights(in: title, query: query) : [])
     }
@@ -123,7 +164,8 @@ public enum SearchMatcher {
 
     /// One insertion, deletion, substitution or adjacent transposition. Longer
     /// words accept a two-edit distance, but short abbreviations never do.
-    private static func isTypo(_ query: String, of word: String) -> Bool {
+    /// Shared by file, launcher-row and app matching.
+    static func isTypo(_ query: String, of word: String) -> Bool {
         let left = Array(query), right = Array(word)
         let budget = left.count >= 8 ? 2 : 1
         guard abs(left.count - right.count) <= budget else { return false }
@@ -198,13 +240,14 @@ public enum LauncherRanking {
     /// `.words` tier partial-initials and word matches share. Never `.exact`:
     /// that would reorder the Apps list itself (e.g. "st" → Sublime Text over
     /// Stickies) and let an acronym beat a file whose name literally is the
-    /// query — see `exactStemFileStillBeatsUnlearnedAcronym`.
+    /// query — see `exactStemFileStillBeatsUnlearnedAcronym`. An app typo
+    /// ("salck") the word matcher can't place still ranks, at `.fuzzy`.
     private static func matchNameOrAcronym(name: String, query: String) -> SearchMatch {
-        if AppMatcher.score(query: query, name: name) == .initials {
-            let tier: SearchMatch.Tier = AppMatcher.initials(of: name) == AppMatcher.fold(query) ? .prefix : .words
-            return SearchMatch(tier: tier)
+        let match = AppMatcher.score(query: query, name: name)
+        if match == .initials {
+            return SearchMatch(tier: AppMatcher.isFullAcronym(query, of: name) ? .prefix : .words)
         }
-        return SearchMatcher.match(query: query, title: name) ?? SearchMatch(tier: .related)
+        return SearchMatcher.match(query: query, title: name) ?? SearchMatch(tier: match == .typo ? .fuzzy : .related)
     }
 
     /// Ordering, most to least significant: fixed `priority` (-1 kinds, then

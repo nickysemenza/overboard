@@ -11,8 +11,8 @@ struct LauncherSearchBar: View {
     var onShowDrawer: (() -> Void)?
     /// Gates the search-bar spinner behind a short delay so it doesn't
     /// flicker on every keystroke — `isSearching` is true through the whole
-    /// 120 ms debounce window (stream 2a), not just while a request is
-    /// actually in flight.
+    /// secondary-pass debounce window (stream 2a), not just while a request
+    /// is actually in flight.
     @State private var showSpinner = false
     @State private var spinnerDelayTask: Task<Void, Never>?
 
@@ -97,7 +97,7 @@ struct LauncherFooterBar: View {
             primary: self.viewModel.primaryAction.map { action in
                 let label = self.viewModel.selectedActions.contains(.paste)
                     ? "Paste to \(self.viewModel.targetAppName)" : self.viewModel.primaryActionLabel ?? action.label
-                return .init(label: label) { self.viewModel.performPanelCommit(.paste) }
+                return .init(label: label) { self.viewModel.commit() }
             },
             secondary: .actions { self.viewModel.togglePalette() }
         )
@@ -134,7 +134,7 @@ struct LauncherResultList: View {
                             excerpt: excerpt,
                             actions: self.viewModel.actions(for: result),
                             onSelect: { self.viewModel.select(at: index) },
-                            onCommit: { self.viewModel.select(at: index); self.viewModel.performPanelCommit(.paste) },
+                            onCommit: { self.viewModel.select(at: index); self.viewModel.commit() },
                             onPerformAction: { action in
                                 self.viewModel.select(at: index)
                                 self.viewModel.perform(action)

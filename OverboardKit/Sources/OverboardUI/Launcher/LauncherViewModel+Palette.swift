@@ -16,8 +16,10 @@ public extension LauncherViewModel {
     }
 
     /// Opens the palette (only when a row with actions is selected) or closes it
-    /// if already open.
+    /// if already open. Either way a Return still queued behind the search is
+    /// dropped: the palette is a new decision about the row.
     func togglePalette() {
+        self.pendingCommit = nil
         if self.isPaletteOpen {
             self.closePalette()
         } else {

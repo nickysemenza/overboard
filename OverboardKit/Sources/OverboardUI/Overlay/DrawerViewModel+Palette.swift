@@ -187,6 +187,7 @@ public extension DrawerViewModel {
     }
 
     func togglePalette() {
+        self.pendingAction = nil
         guard self.mode == .history else { return }
         if self.isPaletteOpen {
             self.closePalette()

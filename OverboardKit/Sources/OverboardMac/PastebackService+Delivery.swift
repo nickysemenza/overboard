@@ -16,34 +16,12 @@ extension PastebackService {
         restoreClipboard: Bool,
         mode: PasteMode = .full
     ) async -> Outcome {
-        let operation = self.beginOperation()
-        return await self.runOperation(operation) {
-            do {
-                let items = try await self.buildPasteboardItems(for: item, mode: mode)
-                return await self.publish(ClipboardDelivery(
-                    items: items, itemID: item.id, target: target,
-                    restoreClipboard: restoreClipboard, copyOnly: false
-                ), operation: operation)
-            } catch {
-                return self.finishFailure(operation, error: error)
-            }
-        }
+        await self.publishItem(item, mode: mode, into: target, restoreClipboard: restoreClipboard, copyOnly: false)
     }
 
     @discardableResult
     public func copy(_ item: ClipItem) async -> Outcome {
-        let operation = self.beginOperation()
-        return await self.runOperation(operation) {
-            do {
-                let items = try await self.buildPasteboardItems(for: item, mode: .full)
-                return await self.publish(ClipboardDelivery(
-                    items: items, itemID: item.id, target: nil,
-                    restoreClipboard: false, copyOnly: true
-                ), operation: operation)
-            } catch {
-                return self.finishFailure(operation, error: error)
-            }
-        }
+        await self.publishItem(item, mode: .full, into: nil, restoreClipboard: false, copyOnly: true)
     }
 
     public func pasteText(
@@ -57,6 +35,27 @@ extension PastebackService {
     @discardableResult
     public func copyText(_ text: String) async -> Outcome {
         await self.publishText(text, into: nil, restoreClipboard: false, copyOnly: true)
+    }
+
+    private func publishItem(
+        _ item: ClipItem,
+        mode: PasteMode,
+        into target: NSRunningApplication?,
+        restoreClipboard: Bool,
+        copyOnly: Bool
+    ) async -> Outcome {
+        let operation = self.beginOperation()
+        return await self.runOperation(operation) {
+            do {
+                let items = try await self.buildPasteboardItems(for: item, mode: mode)
+                return await self.publish(ClipboardDelivery(
+                    items: items, itemID: item.id, target: target,
+                    restoreClipboard: restoreClipboard, copyOnly: copyOnly
+                ), operation: operation)
+            } catch {
+                return self.finishFailure(operation, error: error)
+            }
+        }
     }
 
     private func publishText(
@@ -133,7 +132,6 @@ extension PastebackService {
             token: token, changeCount: self.pasteboard.changeCount, backup: backup, probe: probe
         )
         self.clipboardSession = session
-        self.activeProbe = delivery.copyOnly ? nil : probe
         guard self.owns(session) else { throw CancellationError() }
         return session
     }
@@ -157,11 +155,13 @@ extension PastebackService {
             )
             return .copied
         }
-        guard self.activate(delivery.target) else {
+        guard let delay = self.dispatchDelay(for: delivery.target) else {
             self.cancel()
             return .failed
         }
-        try await self.sleep(.milliseconds(90))
+        if delay > .zero {
+            try await self.sleep(delay)
+        }
         guard self.isCurrent(operation), self.owns(session) else { throw CancellationError() }
         guard self.isTargetActive(delivery.target), self.dispatch() else {
             self.cancel()
@@ -171,5 +171,15 @@ extension PastebackService {
             self.scheduleRestoration(probe: session.probe, operation: operation)
         }
         return .dispatched
+    }
+
+    /// How long to wait before Cmd-V, or nil when the target can't be
+    /// activated. A target that is already frontmost skips activation; the
+    /// target is checked again after the wait either way.
+    private func dispatchDelay(for target: NSRunningApplication?) -> Duration? {
+        if target != nil, self.isTargetActive(target) {
+            return self.activeDispatchDelay
+        }
+        return self.activate(target) ? self.activationDispatchDelay : nil
     }
 }

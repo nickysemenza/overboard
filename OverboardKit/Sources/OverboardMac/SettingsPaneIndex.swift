@@ -18,20 +18,22 @@ public final class SettingsPaneIndex {
         }
     }
 
-    private var cache: [Entry] = []
-    private var lastScan: Date?
-    private let maxCacheAge: TimeInterval = 300
+    private let cache: ScanCache<Entry>
 
-    public init() {}
+    public init(scanner: (@Sendable () async -> [Entry])? = nil) {
+        self.cache = ScanCache(scanner: scanner ?? {
+            await Task.detached(priority: .utility) { SettingsPaneIndex.scan() }.value
+        })
+    }
 
     public func entries() async -> [Entry] {
-        if let lastScan, Date.now.timeIntervalSince(lastScan) < self.maxCacheAge {
-            return self.cache
-        }
-        let scanned = await Task.detached(priority: .utility) { Self.scan() }.value
-        self.cache = scanned
-        self.lastScan = .now
-        return scanned
+        await self.cache.read()
+    }
+
+    /// Starts a background scan when the cache is cold or stale, so the first
+    /// query doesn't wait for one.
+    public func warm() {
+        self.cache.warm()
     }
 
     private nonisolated static func scan() -> [Entry] {

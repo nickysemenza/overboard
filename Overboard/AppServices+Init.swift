@@ -52,15 +52,18 @@ extension AppServices {
     }
 
     /// Builds the launcher's view model: every result provider, the command
-    /// palette's inclusion/subtitle rules, and the pinned Spotify row.
+    /// palette's inclusion/subtitle rules, and the pinned Spotify row. The
+    /// app and settings-pane indexes come from `AppServices` so `start()` can
+    /// warm them before the first ⌥Space.
     static func makeLauncherViewModel(
         store: ClipStore,
         spotify: SpotifyNowPlayingMonitor,
         calendar: CalendarSource,
+        indexes: (apps: AppIndex, settingsPanes: SettingsPaneIndex),
         pausedSnapshot: OSAllocatedUnfairLock<Bool>
     ) -> LauncherViewModel {
         let launcherViewModel = LauncherViewModel(
-            instantProviders: Self.makeInstantProviders(calendar: calendar),
+            instantProviders: Self.makeInstantProviders(calendar: calendar, indexes: indexes),
             secondaryProviders: [
                 ConditionalProvider(SnippetSearchProvider(store: store)) {
                     Defaults[.launcherSnippetResults]
@@ -108,14 +111,17 @@ extension AppServices {
     /// actions (lock/sleep/restart), audio outputs, and calendar events — every result cheap
     /// enough to compute on each keystroke. Split out of
     /// `makeLauncherViewModel` to keep that initializer readable.
-    private static func makeInstantProviders(calendar: CalendarSource) -> [any LauncherProvider] {
+    private static func makeInstantProviders(
+        calendar: CalendarSource,
+        indexes: (apps: AppIndex, settingsPanes: SettingsPaneIndex)
+    ) -> [any LauncherProvider] {
         [
-            QuicklinkProvider { Quicklink.parse(Defaults[.launcherQuicklinks]) },
+            // Both preference readers are memoized on the raw text, so a
+            // keystroke doesn't re-parse an unchanged Settings box.
+            QuicklinkProvider { Preferences.currentQuicklinks() },
             ShellCommandProvider(isAvailable: { GhosttyLauncher.isInstalledCached() }),
-            AppSearchProvider(index: AppIndex(), limit: 60) {
-                AppMatcher.parseAliases(Defaults[.launcherAppAliases])
-            },
-            ConditionalProvider(SettingsPaneSearchProvider(index: SettingsPaneIndex())) {
+            AppSearchProvider(index: indexes.apps, limit: 60) { Preferences.currentAppAliases() },
+            ConditionalProvider(SettingsPaneSearchProvider(index: indexes.settingsPanes)) {
                 Defaults[.launcherSettingsResults]
             },
             ConditionalProvider(SystemActionProvider(

@@ -20,4 +20,22 @@ public struct ClipboardFilter: Sendable, Equatable {
     public var pinnedOnly = false
 
     public init() {}
+
+    /// In-memory twin of `ClipStore.browseHistory`'s filter SQL, for rows that
+    /// never ran through it (semantic matches). Secrets never match.
+    func matches(_ item: ClipItem, now: Date = .now) -> Bool {
+        if let kind, item.kind != kind {
+            return false
+        }
+        if let source, item.sourceAppName != source {
+            return false
+        }
+        if let cutoff = self.period.cutoff(now: now), item.lastUsedAt < cutoff {
+            return false
+        }
+        if self.pinnedOnly, !item.isPinned {
+            return false
+        }
+        return !item.isSecret
+    }
 }

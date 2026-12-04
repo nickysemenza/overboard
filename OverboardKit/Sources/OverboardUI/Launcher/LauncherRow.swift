@@ -172,18 +172,25 @@ struct LauncherRow: View {
     }
 
     /// Image clips show the actual picture instead of the source-app icon,
-    /// same payload + downscale path as the drawer cards.
+    /// same downscale path as the drawer cards: straight off the blob file
+    /// when there is one, so a large screenshot never fully loads into memory
+    /// for a row icon.
     private func loadThumbnailIfNeeded() async {
         guard case let .clip(item) = self.result, item.kind == .image else {
             self.thumbnail = nil
             return
         }
         guard let rep = try? await store.representations(for: item.id)
-            .first(where: { $0.uti == WellKnownUTI.png }),
-            let data = try? await store.payload(for: rep)
+            .first(where: { $0.uti == WellKnownUTI.png })
         else { return }
         // 2× the 28 pt frame so Retina stays sharp.
-        self.thumbnail = ItemCardView.thumbnail(from: data, maxPixel: 64)
+        if let url = await store.blobURL(for: rep),
+           let image = await Self.downsampledThumbnail(at: url, maxPixel: 64)
+        {
+            self.thumbnail = NSImage(cgImage: image, size: .zero)
+        } else if let data = try? await store.payload(for: rep) {
+            self.thumbnail = ItemCardView.thumbnail(from: data, maxPixel: 64)
+        }
     }
 
     private var title: String {
@@ -238,31 +245,6 @@ struct LauncherRow: View {
         }
     }
 
-    /// SF Symbol per launcher command — matched to what the command does so the
-    /// row reads at a glance.
-    private static func commandSymbol(for command: LauncherCommand) -> String {
-        switch command {
-        case .version: "info.circle.fill"
-        case .stats: "chart.bar.fill"
-        case .pause: "pause.circle.fill"
-        case .resume: "play.circle.fill"
-        case .clear: "trash.fill"
-        case .settings: "gearshape.fill"
-        }
-    }
-
-    /// Missing paths (demo mode's fake files) get their file-type icon
-    /// instead of the blank generic-document one.
-    private static func fileIcon(for url: URL) -> NSImage {
-        // Generic type icons are metadata-only; probing a dataless file or
-        // requesting a Quick Look thumbnail here can trigger a download.
-        if url.pathExtension == "app" {
-            return NSWorkspace.shared.icon(forFile: url.path)
-        }
-        let type = UTType(filenameExtension: url.pathExtension) ?? .data
-        return NSWorkspace.shared.icon(for: type)
-    }
-
     /// Only the now-playing row keeps a trailing badge: it's the one row kind
     /// with no section header above it, so the "Spotify" label is what marks it
     /// as music rather than a plain clip. Snippet/Clipboard badges moved to the
@@ -295,4 +277,50 @@ struct LauncherRow: View {
             .trimmingCharacters(in: .whitespaces)
         return (line?.isEmpty ?? true) ? nil : line
     }
+}
+
+// MARK: - Icons
+
+extension LauncherRow {
+    /// Decoding a large image is CPU work even when downsampled, so it runs
+    /// off the main actor.
+    @concurrent
+    private nonisolated static func downsampledThumbnail(at url: URL, maxPixel: Int) async -> CGImage? {
+        ImageDownsampler.downsampledImage(fromURL: url, maxPixel: maxPixel)
+    }
+
+    /// SF Symbol per launcher command — matched to what the command does so the
+    /// row reads at a glance.
+    private static func commandSymbol(for command: LauncherCommand) -> String {
+        switch command {
+        case .version: "info.circle.fill"
+        case .stats: "chart.bar.fill"
+        case .pause: "pause.circle.fill"
+        case .resume: "play.circle.fill"
+        case .clear: "trash.fill"
+        case .settings: "gearshape.fill"
+        }
+    }
+
+    /// Missing paths (demo mode's fake files) get their file-type icon
+    /// instead of the blank generic-document one. Cached by app path or file
+    /// type, because `body` runs again on every keystroke and selection move.
+    private static func fileIcon(for url: URL) -> NSImage {
+        // Generic type icons are metadata-only; probing a dataless file or
+        // requesting a Quick Look thumbnail here can trigger a download.
+        let type = url.pathExtension == "app" ? nil : UTType(filenameExtension: url.pathExtension) ?? .data
+        let key = (type.map { "type:\($0.identifier)" } ?? "app:\(url.path)") as NSString
+        if let cached = Self.iconCache.object(forKey: key) {
+            return cached
+        }
+        let icon = type.map { NSWorkspace.shared.icon(for: $0) } ?? NSWorkspace.shared.icon(forFile: url.path)
+        Self.iconCache.setObject(icon, forKey: key)
+        return icon
+    }
+
+    private static let iconCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 256
+        return cache
+    }()
 }

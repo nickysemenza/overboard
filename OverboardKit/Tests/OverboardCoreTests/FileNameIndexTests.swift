@@ -34,6 +34,19 @@ struct FileNameIndexTests {
         #expect(try await index.search("ux ab").count == 1)
     }
 
+    @Test func camelCaseWordsOutrankSubstrings() async throws {
+        let index = try FileNameIndex()
+        try await index.upsert([
+            self.entry("/fixture/remodeling-view.txt"),
+            self.entry("/fixture/UI/DrawerViewModel.swift"),
+        ])
+        let names = try await index.search("view model").compactMap { result -> String? in
+            guard case let .file(name, _, _) = result else { return nil }
+            return name
+        }
+        #expect(names == ["DrawerViewModel.swift", "remodeling-view.txt"])
+    }
+
     @Test func scanReconciliationPreservesOtherRootsAndUnvisitedSubtrees() async throws {
         let index = try FileNameIndex()
         try await index.upsert([self.entry("/fixture/a/old.txt"), self.entry("/fixture/b/keep.txt")])

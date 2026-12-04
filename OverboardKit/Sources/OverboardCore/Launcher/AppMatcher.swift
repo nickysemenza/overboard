@@ -6,13 +6,15 @@ import Foundation
 public enum AppMatcher {
     /// Match quality, weakest first (synthesized Comparable uses case order).
     public enum Match: Comparable, Sendable {
+        /// One or two edits from the name or one of its words: "salck" → Slack.
+        case typo
         case substring
         case initials
         case namePrefix
         case alias
     }
 
-    /// Case- and diacritic-insensitive fold, matching FileNameMatcher and the
+    /// Case- and diacritic-insensitive fold, matching the file index and the
     /// FTS index so "cafe" finds "Café" and the whole launcher session treats
     /// accents the same way for apps, files, clips, and emoji (EmojiMatcher
     /// reuses this — public for that).
@@ -29,23 +31,45 @@ public enum AppMatcher {
         if foldedName.hasPrefix(foldedQuery) {
             return .namePrefix
         }
-        let initials = self.initials(of: name)
-        if initials.hasPrefix(foldedQuery), initials.count > 1 {
+        let words = SearchMatcher.words(in: name)
+        if self.acronyms(words: words, foldedName: foldedName)
+            .contains(where: { $0.count > 1 && $0.hasPrefix(foldedQuery) })
+        {
             return .initials
         }
         if foldedName.contains(foldedQuery) {
             return .substring
         }
+        // Edit distance is the costliest check, so it runs last and only for
+        // queries long enough that one slip isn't a different word.
+        if foldedQuery.count >= 4,
+           ([foldedName] + words).contains(where: { SearchMatcher.isTypo(foldedQuery, of: $0) })
+        {
+            return .typo
+        }
         return nil
     }
 
-    /// One initial per run of letters/digits, folded like `fold`. Splits on
-    /// any non-alphanumeric character (not just space and hyphen), so
-    /// "T3 Code (Alpha)" → "tca" and "1Password for Safari" → "1fs" — the
-    /// same word boundaries `SearchMatcher.tokens` uses, so acronym detection
-    /// here and word matching there agree on what a "word" is.
+    /// One initial per word of `SearchMatcher.words(in:)`, so CamelCase
+    /// counts as a boundary: "SublimeMerge" → "sm", "XcodeBuild" → "xb",
+    /// "T3 Code (Alpha)" → "tca", "1Password for Safari" → "1fs".
     public static func initials(of name: String) -> String {
-        String(self.fold(name).split { !$0.isLetter && !$0.isNumber }.compactMap(\.first))
+        String(SearchMatcher.words(in: name).compactMap(\.first))
+    }
+
+    /// Whether `query` is every initial of `name`, by either reading in
+    /// `acronyms(of:)`.
+    static func isFullAcronym(_ query: String, of name: String) -> Bool {
+        self.acronyms(words: SearchMatcher.words(in: name), foldedName: self.fold(name)).contains(self.fold(query))
+    }
+
+    /// The CamelCase-aware initials plus, when they differ, one initial per
+    /// separator-delimited word, so learning "qtp" for "QuickTime Player"
+    /// never breaks the "qp" people already type.
+    private static func acronyms(words: [String], foldedName: String) -> [String] {
+        let camel = String(words.compactMap(\.first))
+        let separated = String(foldedName.split { !$0.isLetter && !$0.isNumber }.compactMap(\.first))
+        return separated == camel ? [camel] : [camel, separated]
     }
 
     /// Indices into `names`, best match first, ties broken by shorter then

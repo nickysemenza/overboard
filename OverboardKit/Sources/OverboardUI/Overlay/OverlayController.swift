@@ -44,6 +44,12 @@ public final class OverlayController {
     public var onBrowseHistory: (String, NSRunningApplication?) -> Void = { _, _ in }
     public var onBrowseHistoryState: ((ClipboardBrowserHandoff, NSRunningApplication?) -> Void)?
     public var onRunAction: (ClipAction, [ClipItem], NSRunningApplication?) -> Void = { _, _, _ in }
+    /// Awaited on every summon before the drawer's first fetch, e.g. to ingest
+    /// a capture still pending on the pasteboard so it's the first card.
+    public var beforeInitialRefresh: (() async -> Void)? {
+        get { self.viewModel.beforeInitialRefresh }
+        set { self.viewModel.beforeInitialRefresh = newValue }
+    }
 
     public init(store: ClipStore, stack: PasteStack) {
         self.viewModel = DrawerViewModel(store: store, stack: stack)
@@ -130,6 +136,17 @@ public final class OverlayController {
         self.panel?.isVisible ?? false
     }
 
+    /// Builds the panel and its view hierarchy offscreen and fetches the
+    /// recent list, so the first summon paints cards instead of paying for
+    /// both while the user waits. Call once at launch.
+    public func prewarm() {
+        guard self.panel == nil else { return }
+        let panel = self.makePanel()
+        self.panel = panel
+        panel.contentView?.layoutSubtreeIfNeeded()
+        self.viewModel.searchTask = Task { await self.viewModel.refresh() }
+    }
+
     /// Commits the currently selected item — same path as pressing Return.
     public func commitSelection(mode: PasteMode = .full) {
         self.viewModel.selectCurrent(mode: mode)
@@ -150,12 +167,12 @@ public final class OverlayController {
         self.viewModel.togglePreview()
     }
 
-    /// Move the selection — same path as ←/→.
+    /// Move the selection — same path as ←/→ and ↑/↓.
     public func moveSelection(_ delta: Int) {
         self.viewModel.moveSelection(delta)
     }
 
-    /// Grow the multi-selection — same path as ⇧→/⇧←.
+    /// Grow the multi-selection — same path as ⇧→/⇧← and ⇧↓/⇧↑.
     public func extendSelection(_ delta: Int) {
         self.viewModel.extendSelection(delta)
     }

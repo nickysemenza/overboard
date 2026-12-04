@@ -88,7 +88,7 @@ public final class ClipboardMonitor {
         // so capture keeps working while menus are tracked.
         let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.tick()
+                _ = self?.flushPendingCapture()
             }
         }
         // Tolerance lets the system coalesce these wakeups with other timers
@@ -103,10 +103,6 @@ public final class ClipboardMonitor {
         self.admission.invalidate()
         self.timer?.invalidate()
         self.timer = nil
-    }
-
-    private func tick() {
-        self.flushPendingCapture()
     }
 
     @discardableResult
