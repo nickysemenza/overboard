@@ -47,12 +47,16 @@ public final class PastebackService {
     let dispatch: () -> Bool
     let sleep: (Duration) async throws -> Void
     let writeObjects: ([NSPasteboardItem]) -> Bool
+    /// Wait before Cmd-V when the target is already frontmost (Overboard's
+    /// panels never activate, so it usually is).
+    let activeDispatchDelay: Duration
+    /// Wait before Cmd-V after activating the target, so the switch lands first.
+    let activationDispatchDelay: Duration
     let consumptionTimeout: Duration
     let logger = Logger(subsystem: "com.nickysemenza.overboard", category: "pasteback")
     var operationID: UUID?
     var operationTask: Task<Outcome, Never>?
     var clipboardSession: ClipboardSession?
-    var activeProbe: PasteConsumptionProbe?
     var restoreTask: Task<Void, Never>?
 
     public var beforePublication: (() async throws -> Void)?
@@ -79,6 +83,8 @@ public final class PastebackService {
         isTargetActive: @escaping (NSRunningApplication?) -> Bool = { _ in true },
         dispatch: @escaping () -> Bool = { true },
         sleep: @escaping (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        activeDispatchDelay: Duration = .milliseconds(15),
+        activationDispatchDelay: Duration = .milliseconds(90),
         consumptionTimeout: Duration = .seconds(5),
         writeObjects: (([NSPasteboardItem]) -> Bool)? = nil
     ) {
@@ -89,6 +95,8 @@ public final class PastebackService {
         self.isTargetActive = isTargetActive
         self.dispatch = dispatch
         self.sleep = sleep
+        self.activeDispatchDelay = activeDispatchDelay
+        self.activationDispatchDelay = activationDispatchDelay
         self.consumptionTimeout = consumptionTimeout
         self.writeObjects = writeObjects ?? { pasteboard.writeObjects($0) }
     }
@@ -100,11 +108,15 @@ public final class PastebackService {
 
     public func cancel() {
         self.operationID = nil
+        self.cancelTasks()
+        self.restoreOwnedClipboard()
+    }
+
+    private func cancelTasks() {
         self.operationTask?.cancel()
         self.operationTask = nil
         self.restoreTask?.cancel()
         self.restoreTask = nil
-        self.restoreOwnedClipboard()
     }
 
     func runOperation(
@@ -125,10 +137,7 @@ public final class PastebackService {
     }
 
     func beginOperation() -> Operation {
-        self.operationTask?.cancel()
-        self.operationTask = nil
-        self.restoreTask?.cancel()
-        self.restoreTask = nil
+        self.cancelTasks()
         if let session = self.clipboardSession, !self.owns(session) {
             self.clipboardSession = nil
         }

@@ -11,33 +11,22 @@ public final class AppIndex {
         public let url: URL
     }
 
-    private var cache: [Entry] = []
-    private var lastScan: Date?
-    private let maxCacheAge: TimeInterval = 300
-    private var scanTask: Task<[Entry], Never>?
-    private let scanner: @Sendable () async -> [Entry]
+    private let cache: ScanCache<Entry>
 
     public init(scanner: (@Sendable () async -> [Entry])? = nil) {
-        self.scanner = scanner ?? {
+        self.cache = ScanCache(scanner: scanner ?? {
             await Task.detached(priority: .utility) { AppIndex.scan() }.value
-        }
+        })
     }
 
     public func entries() async -> [Entry] {
-        if let lastScan, Date.now.timeIntervalSince(lastScan) < self.maxCacheAge {
-            return self.cache
-        }
-        if let scanTask {
-            return await scanTask.value
-        }
-        let scanner = self.scanner
-        let worker = Task { await scanner() }
-        self.scanTask = worker
-        let scanned = await worker.value
-        self.cache = scanned
-        self.lastScan = .now
-        self.scanTask = nil
-        return scanned
+        await self.cache.read()
+    }
+
+    /// Starts a background scan when the cache is cold or stale, so the first
+    /// query doesn't wait for one.
+    public func warm() {
+        self.cache.warm()
     }
 
     private nonisolated static func scan() -> [Entry] {

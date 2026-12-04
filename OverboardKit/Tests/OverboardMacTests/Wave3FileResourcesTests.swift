@@ -104,6 +104,47 @@ struct Wave3FileResourcesTests {
         #expect(results.first?.id == learned)
         #expect(results.count == 5)
     }
+
+    @Test func concurrentColdSettingsPaneReadsShareOneScan() async {
+        let scanner = SettingsPaneScanStub()
+        let index = SettingsPaneIndex(scanner: { await scanner.scan() })
+        async let first = index.entries()
+        async let second = index.entries()
+        await scanner.gate.waitUntilEntered()
+        scanner.gate.release()
+        let entries = await (first, second)
+        #expect(entries.0 == SettingsPaneScanStub.entries)
+        #expect(entries.1 == SettingsPaneScanStub.entries)
+        #expect(scanner.count == 1)
+    }
+
+    @Test func settingsPaneWarmScansWithoutAReaderAndFillsTheCache() async {
+        let scanner = SettingsPaneScanStub()
+        let index = SettingsPaneIndex(scanner: { await scanner.scan() })
+        index.warm()
+        await scanner.gate.waitUntilEntered()
+        scanner.gate.release()
+        #expect(await index.entries() == SettingsPaneScanStub.entries)
+        index.warm()
+        #expect(await index.entries() == SettingsPaneScanStub.entries)
+        #expect(scanner.count == 1)
+    }
+}
+
+@MainActor
+private final class SettingsPaneScanStub {
+    static let entries = [
+        SettingsPaneIndex.Entry(name: "Sound", url: URL(fileURLWithPath: "/Extensions/Sound.appex")),
+    ]
+
+    let gate = PastebackTestGate()
+    private(set) var count = 0
+
+    func scan() async -> [SettingsPaneIndex.Entry] {
+        self.count += 1
+        await self.gate.wait()
+        return Self.entries
+    }
 }
 
 private actor Wave3AppScanCounter {
