@@ -22,6 +22,7 @@ public extension DrawerViewModel {
 
     /// ⇧←/⇧→: grow the selection from the anchor.
     func extendSelection(_ delta: Int) {
+        self.pendingAction = nil
         guard self.mode == .history, !self.items.isEmpty else { return }
         let next = min(max(self.selectedIndex + delta, 0), self.items.count - 1)
         guard next != self.selectedIndex else { return }
@@ -56,13 +57,13 @@ public extension DrawerViewModel {
     /// reloads itself via `task(id:)`.
     func jump(toItemID id: String) {
         if let index = self.items.firstIndex(where: { $0.id == id }) {
+            self.pendingAction = nil
             self.collapseMultiSelection()
             self.selectedIndex = index
             return
         }
         self.query = ""
-        self.searchTask?.cancel()
-        self.searchTask = Task { await self.refresh(resetSelection: false, followItemID: id) }
+        self.reloadResults(followItemID: id)
     }
 
     /// Actions applicable to the current selection.

@@ -18,6 +18,7 @@ public extension DrawerViewModel {
     }
 
     func togglePreview() {
+        self.pendingAction = nil
         switch self.previewState {
         case .hidden:
             guard self.selectedItem != nil else { return }
@@ -67,6 +68,7 @@ public extension DrawerViewModel {
     }
 
     func beginEdit() {
+        self.pendingAction = nil
         guard let item = self.selectedItem,
               item.kind == .text || item.kind == .link
         else { return }

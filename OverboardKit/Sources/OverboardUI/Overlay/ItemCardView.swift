@@ -8,11 +8,6 @@ struct ItemCardView: View {
     let isSelected: Bool
     let store: ClipStore
     var applicableActions: [ClipAction] = []
-    /// True when the card strip's frecency order put this item above a
-    /// strictly newer neighbor (see `DrawerViewModel.StripEntry`). Defaults to
-    /// false so previews and snapshot tests that construct a card directly
-    /// don't all need to opt in.
-    var rankedAboveNewer: Bool = false
     var onRunAction: (ClipAction) -> Void = { _ in }
     var onPinToggle: () -> Void = {}
     var onDelete: () -> Void = {}
@@ -21,8 +16,7 @@ struct ItemCardView: View {
     var onAITransform: (AITransform) -> Void = { _ in }
     var onPreview: () -> Void = {}
 
-    /// `internal`: read from `loadThumbnailIfNeeded()` in
-    /// ItemCardView+Loading.swift, in addition to this file.
+    /// `internal`: read from ItemCardView+Loading.swift, in addition to this file.
     @Environment(\.colorScheme) var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     /// `internal`: read from `footer` in ItemCardView+Bodies.swift.
@@ -31,22 +25,15 @@ struct ItemCardView: View {
     /// with the type inside it — `cardShell` owns the matching width metric.
     /// `internal`: read from `textPreviewLineLimit` in ItemCardView+Bodies.swift.
     @ScaledMetric(relativeTo: .callout) var cardHeight: CGFloat = CardMetrics.height
-    /// `internal`: read in ItemCardView+Bodies.swift, set from
-    /// ItemCardView+Loading.swift.
-    @State var thumbnail: NSImage?
+    /// Media this card decoded itself. The body reads them through
+    /// `thumbnail`, `miniCode`, and `swatch` (ItemCardView+Loading.swift),
+    /// which fall back to `CardMediaCache`. `internal`: set from that file.
+    @State var loadedThumbnail: NSImage?
+    @State var loadedMiniCode: NSAttributedString?
+    @State var loadedSwatch: NSColor?
     @State private var hovering = false
-    @State var miniCode: NSAttributedString?
-    /// The (length-capped) source text behind `miniCode`, kept so a
-    /// colorScheme flip can re-highlight without re-fetching from the store.
-    /// `internal`: set from ItemCardView+Loading.swift.
-    @State var miniCodeSource: String?
-    @State var swatch: NSColor?
     @State var faviconImage: NSImage?
     @State var linkPreviewImage: NSImage?
-    /// Dominant color of the source app's icon, for the tinted header
-    /// gradient — computed once per `.task(id:)` pass instead of during
-    /// every layout pass. `internal`: set from ItemCardView+Loading.swift.
-    @State var headerTint: Color?
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             self.header
@@ -65,12 +52,11 @@ struct ItemCardView: View {
         .cardShell(isSelected: self.isSelected)
         .motion(.easeOut(duration: 0.12), value: self.hovering)
         .onHover { self.hovering = $0 }
-        .task(id: self.item.id) {
-            await self.loadThumbnailIfNeeded()
+        .task(id: self.item) {
+            await self.loadMedia()
         }
         .onChange(of: self.colorScheme) {
-            guard let source = self.miniCodeSource else { return }
-            Task { self.miniCode = await CodeHighlighter.highlight(source, dark: self.colorScheme == .dark) }
+            Task { await self.loadCodeHighlight() }
         }
         .contextMenu {
             Button("Paste") { self.onPaste(.full) }
@@ -202,8 +188,12 @@ struct ItemCardView: View {
             // Paste-style signature: header tinted by the source app's icon.
             // Increase Contrast drops the gradient: an arbitrary app-icon color
             // behind the source name is exactly the kind of low-contrast pairing
-            // the setting exists to remove.
-            if let tint = self.headerTint, self.contrast != .increased {
+            // the setting exists to remove. Read here rather than loaded into
+            // state: `AppIconCache` computes each app's tint once, and a card
+            // re-created mid-session draws its tinted header on the first frame.
+            if self.contrast != .increased,
+               let tint = AppIconCache.shared.tint(forBundleID: self.item.sourceBundleID)
+            {
                 LinearGradient(
                     colors: [tint.opacity(0.45), tint.opacity(0.2)],
                     startPoint: .leading,

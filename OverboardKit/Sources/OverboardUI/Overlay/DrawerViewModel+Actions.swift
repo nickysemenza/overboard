@@ -4,6 +4,8 @@ import OverboardCore
 
 public extension DrawerViewModel {
     func performPanelAction(_ action: PanelActionID) {
+        // Before the kind checks below, which would read the stale selection.
+        guard action == .preview || !self.holdWhileStale(action) else { return }
         switch action {
         case .paste: self.selectCurrent()
         case .plainPaste:
@@ -11,21 +13,25 @@ public extension DrawerViewModel {
             self.selectCurrent(mode: .plainText)
         case .stack: self.addSelectedToStack()
         case .preview: self.togglePreview()
-        case .copy:
-            switch self.mode {
-            case .history:
-                if let item = self.selectedItem {
-                    self.onCopyClip(item)
-                }
-            case .snippets:
-                if self.snippets.indices.contains(self.selectedIndex) {
-                    self.onCopySnippet(self.snippets[self.selectedIndex])
-                }
+        case .copy: self.copySelected()
+        }
+    }
+
+    private func copySelected() {
+        switch self.mode {
+        case .history:
+            if let item = self.selectedItem {
+                self.onCopyClip(item)
+            }
+        case .snippets:
+            if self.snippets.indices.contains(self.selectedIndex) {
+                self.onCopySnippet(self.snippets[self.selectedIndex])
             }
         }
     }
 
     func moveSelection(_ delta: Int) {
+        self.pendingAction = nil
         guard self.entryCount > 0 else { return }
         self.collapseMultiSelection()
         self.selectedIndex = min(max(self.selectedIndex + delta, 0), self.entryCount - 1)
@@ -44,8 +50,20 @@ public extension DrawerViewModel {
         }
     }
 
+    /// Pastes the selection: Return, the footer's paste button, and
+    /// `OverlayController.commitSelection`.
     func selectCurrent(mode pasteMode: PasteMode = .full) {
+        guard !self.holdWhileStale(pasteMode == .plainText ? .plainPaste : .paste) else { return }
         self.select(at: self.selectedIndex, mode: pasteMode)
+    }
+
+    /// While the cards still show the previous query's results, keeps
+    /// `action` for `refresh` to run on the fresh selection instead. Returns
+    /// whether it was held.
+    private func holdWhileStale(_ action: PanelActionID) -> Bool {
+        guard self.resultsAreStale else { return false }
+        self.pendingAction = action
+        return true
     }
 
     func selectTransformed(at index: Int, transform: ClipTransform) {
@@ -99,8 +117,10 @@ public extension DrawerViewModel {
         let survivingMultiIDs = Set(self.selectedItems.map(\.id)).subtracting([item.id])
         // Optimistically drop the row before the async delete so a rapid repeat
         // (⌘⌫ key-repeat) doesn't re-read the same stale index and delete the
-        // same item twice; refresh() reconciles with the store afterwards.
+        // same item twice; refresh() reconciles with the store afterwards. The
+        // recent list too: a summon opens on it before refetching.
         self.items.remove(at: self.selectedIndex)
+        self.recentItems.removeAll { $0.id == item.id }
         self.selectedIndex = min(self.selectedIndex, max(self.entryCount - 1, 0))
         self.multiSelection = self.remapSelection(to: survivingMultiIDs)
         Task {

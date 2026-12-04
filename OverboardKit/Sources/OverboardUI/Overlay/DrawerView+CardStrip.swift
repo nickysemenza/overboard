@@ -18,13 +18,11 @@ extension DrawerView {
                 .padding(.vertical, 2)
                 .padding(.horizontal, 4)
             }
-            // New generation per summon → entrance animations replay.
-            .id(self.viewModel.showGeneration)
-            .onChange(of: self.viewModel.selectedIndex) {
-                self.scrollToSelection(proxy)
-            }
-            .onChange(of: self.viewModel.mode) {
-                self.scrollToSelection(proxy)
+            // Cards keep their identity (and decoded media) across summons, so
+            // a summon only jumps the strip back to its first card; selection
+            // moves and mode toggles glide.
+            .onChange(of: self.scrollTarget) { old, new in
+                self.scrollToSelection(proxy, animated: old.generation == new.generation)
             }
         }
         .frame(height: CardMetrics.stripHeight(cardHeight: self.cardHeight))
@@ -36,11 +34,7 @@ extension DrawerView {
     }
 
     var historyCards: some View {
-        // `entry.id` is the item id (see `StripEntry`), so selection tracking
-        // and scroll-to-selection below — both keyed on item id — are
-        // unaffected by carrying the ranking hint alongside each item.
-        ForEach(Array(self.viewModel.stripEntries.enumerated()), id: \.element.id) { index, entry in
-            let item = entry.item
+        ForEach(Array(self.viewModel.items.enumerated()), id: \.element.id) { index, item in
             ItemCardView(
                 item: item,
                 index: index,
@@ -49,7 +43,6 @@ extension DrawerView {
                 applicableActions: self.viewModel.isIndexSelected(index)
                     ? self.viewModel.applicableActions
                     : ClipAction.applicable(to: [item]),
-                rankedAboveNewer: entry.rankedAboveNewer,
                 onRunAction: { action in
                     if !self.viewModel.isIndexSelected(index) {
                         self.viewModel.selectedIndex = index
@@ -152,7 +145,23 @@ extension DrawerView {
         }
     }
 
-    func scrollToSelection(_ proxy: ScrollViewProxy) {
+    /// What the strip keeps in view. One value for all three so a summon,
+    /// which also resets the selection, scrolls once and without animation.
+    struct ScrollTarget: Equatable {
+        let generation: Int
+        let index: Int
+        let mode: DrawerMode
+    }
+
+    var scrollTarget: ScrollTarget {
+        ScrollTarget(
+            generation: self.viewModel.showGeneration,
+            index: self.viewModel.selectedIndex,
+            mode: self.viewModel.mode
+        )
+    }
+
+    func scrollToSelection(_ proxy: ScrollViewProxy, animated: Bool) {
         let id: String? = switch self.viewModel.mode {
         case .history:
             self.viewModel.items.indices.contains(self.viewModel.selectedIndex)
@@ -162,7 +171,7 @@ extension DrawerView {
                 ? self.viewModel.snippets[self.viewModel.selectedIndex].id : nil
         }
         guard let id else { return }
-        withAnimation(self.reduceMotion || self.skipsEntranceMotion ? nil : .easeOut(duration: 0.15)) {
+        withAnimation(!animated || self.reduceMotion || self.skipsEntranceMotion ? nil : .easeOut(duration: 0.15)) {
             proxy.scrollTo(id, anchor: .center)
         }
     }

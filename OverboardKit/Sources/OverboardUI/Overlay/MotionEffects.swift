@@ -4,8 +4,11 @@
 
 import SwiftUI
 
-/// Cards ripple up into place when the drawer is summoned. The delay caps so
-/// cards lazily appearing mid-scroll don't lag behind the scroll.
+/// Cards ripple up into place as they join the strip: on the first summon, a
+/// new clip, a search that brings them in, or a lazy scroll. Cards keep their
+/// identity across summons, so a reopen shows them settled. The stagger caps
+/// at the seventh card so the whole ripple stays around 250 ms and cards
+/// lazily appearing mid-scroll don't lag behind the scroll.
 struct CardEntrance: ViewModifier {
     let index: Int
     @State private var shown = false
@@ -15,14 +18,14 @@ struct CardEntrance: ViewModifier {
     func body(content: Content) -> some View {
         content
             .opacity(self.shown ? 1 : 0)
-            .offset(y: self.shown ? 0 : 26)
+            .offset(y: self.shown ? 0 : 12)
             .onAppear {
                 if self.reduceMotion || self.skipsEntranceMotion {
                     self.shown = true; return
                 }
                 withAnimation(
-                    .spring(response: 0.36, dampingFraction: 0.8)
-                        .delay(Double(min(self.index, 8)) * 0.028)
+                    .spring(response: 0.18, dampingFraction: 0.88)
+                        .delay(Double(min(self.index, 6)) * 0.012)
                 ) {
                     self.shown = true
                 }

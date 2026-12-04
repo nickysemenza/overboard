@@ -15,35 +15,14 @@ public enum PreviewState: Sendable {
     case editing
 }
 
-/// One strip card: the item plus the ranking hint the card shows. Derived
-/// once per refresh and carried *in* the element — never looked up by
-/// ForEach position, which SwiftUI may re-evaluate against a stale array.
-/// `nonisolated`: plain data, so `StripEntryTests` can build and compare it
-/// from a synchronous, non-`@MainActor` test function.
-public nonisolated struct StripEntry: Identifiable, Equatable {
-    public let item: ClipItem
-    public let rankedAboveNewer: Bool
-    public var id: String {
-        self.item.id
-    }
-}
-
 @Observable
 public final class DrawerViewModel {
     /// `internal(set)`: mutated from `deleteSelected()` in the actions
     /// extension in another file, in addition to `refresh` in this file.
-    /// `didSet` keeps `stripEntries` in sync with every assignment (full
-    /// replacement in `refresh`, the optimistic removal in `deleteSelected`)
-    /// instead of relying on each call site to remember the second property.
-    public internal(set) var items: [ClipItem] = [] {
-        didSet { self.stripEntries = Self.stripEntries(for: self.items) }
-    }
-
-    /// The card strip's actual iteration target — `items` plus the "ranked
-    /// above a newer item" hint each card renders. Kept as a real stored
-    /// property (not computed on read) so it's the same array `ForEach`
-    /// diffs and identity-tracks across refreshes.
-    public private(set) var stripEntries: [StripEntry] = []
+    public internal(set) var items: [ClipItem] = []
+    /// The last unfiltered recent list, which every summon opens on.
+    /// `internal`: pruned from `deleteSelected()` too.
+    var recentItems: [ClipItem] = []
     public private(set) var snippets: [Snippet] = []
     public private(set) var mode: DrawerMode = .history
     public var query: String = ""
@@ -58,6 +37,22 @@ public final class DrawerViewModel {
     /// means plain single selection. `internal(set)`: mutated from the
     /// multi-selection and paste-action extensions in other files.
     public internal(set) var multiSelection: Set<Int> = []
+    /// True from the moment the query, filter, mode, or summon changes until
+    /// a refresh for them lands: the cards on screen still belong to the
+    /// previous query. A commit made in that window, such as Return pressed
+    /// straight after typing, waits in `pendingAction` instead of acting on
+    /// the old selection.
+    public private(set) var resultsAreStale = false
+    /// The commit made while `resultsAreStale`; it runs against the fresh
+    /// selection as soon as the matching cards land. Moving the selection,
+    /// typing on, toggling the mode, preview, or palette, a new summon, or
+    /// hiding the drawer drops it. `internal`: set and cleared from the
+    /// action, selection, preview, and palette extensions.
+    var pendingAction: PanelActionID?
+    /// Awaited on every summon just before the first fetch, so work that adds
+    /// to history (a capture still pending on the pasteboard) shows up as the
+    /// first card instead of a refresh later.
+    public var beforeInitialRefresh: (() async -> Void)?
 
     let logger = Logger(subsystem: "com.nickysemenza.overboard", category: "drawer")
 
@@ -114,14 +109,15 @@ public final class DrawerViewModel {
         self.store
     }
 
-    public init(store: ClipStore, stack: PasteStack) {
+    /// `searchDebounceInterval` only folds a burst of keystrokes into one
+    /// query; anything longer reads as lag. Tests pass `.zero`.
+    public init(store: ClipStore, stack: PasteStack, searchDebounceInterval: Duration = .milliseconds(20)) {
         self.store = store
         self.stack = stack
-        // Debounce so we don't hit FTS on every keystroke. A pending refresh
-        // surviving prepareForShow/toggleMode is harmless: it re-runs the
-        // current (reset) query.
+        // A pending refresh surviving prepareForShow/toggleMode is harmless:
+        // it re-runs the current (reset) query.
         self.searchDebounceTask = Task { [weak self, searchChannel] in
-            for await _ in searchChannel.debounce(for: .milliseconds(120)) {
+            for await _ in searchChannel.debounce(for: searchDebounceInterval) {
                 await self?.refresh(resetSelection: true)
             }
         }
@@ -131,26 +127,8 @@ public final class DrawerViewModel {
         self.mode == .history ? self.items.count : self.snippets.count
     }
 
-    /// Flags every unpinned item that sits above a strictly newer one in
-    /// `items` — the frecency blend's designed-in reordering (see
-    /// `ClipStore.frecencyOrderSQL`), made visible instead of read as a
-    /// mis-sort. A single backward pass tracks the newest `lastUsedAt` seen
-    /// among later entries (a suffix max); an entry is flagged the moment
-    /// that running max exceeds its own timestamp. `static`, `nonisolated`,
-    /// and pure so it's testable without a `ClipStore` or the main actor.
-    nonisolated static func stripEntries(for items: [ClipItem]) -> [StripEntry] {
-        var entries: [StripEntry] = []
-        entries.reserveCapacity(items.count)
-        var newestAmongLater: Date?
-        for item in items.reversed() {
-            let rankedAboveNewer = !item.isPinned && (newestAmongLater.map { $0 > item.lastUsedAt } ?? false)
-            entries.append(StripEntry(item: item, rankedAboveNewer: rankedAboveNewer))
-            newestAmongLater = max(newestAmongLater ?? item.lastUsedAt, item.lastUsedAt)
-        }
-        return Array(entries.reversed())
-    }
-
-    /// Bumped on every summon so the card strip re-runs entrance animations.
+    /// Bumped on every summon: drops results fetched for an earlier summon,
+    /// and scrolls the card strip back to its first card.
     public private(set) var showGeneration = 0
 
     /// Reset and reload; called every time the drawer is summoned.
@@ -158,6 +136,10 @@ public final class DrawerViewModel {
         self.query = ""
         self.browserFilter = ClipboardFilter()
         self.pendingBrowserState = nil
+        // The first frame paints before this summon's fetch lands, so open on
+        // the last recent list rather than whatever the drawer was hidden on
+        // (a search, a filter, snippets). It only lacks clips copied since.
+        self.items = self.recentItems
         self.selectedIndex = 0
         self.multiSelection = []
         self.mode = .history
@@ -167,8 +149,7 @@ public final class DrawerViewModel {
         self.showGeneration += 1
         // No visibility callback: show() always sets the collapsed frame.
         self.previewState = .hidden
-        self.searchTask?.cancel()
-        self.searchTask = Task { await self.refresh() }
+        self.reloadResults(beforeFetch: self.beforeInitialRefresh)
     }
 
     /// While the drawer is visible, any store change (background enrichment,
@@ -187,10 +168,13 @@ public final class DrawerViewModel {
                         isInitialEmission = false
                         continue
                     }
-                    let selectedID: String? = self.mode == .history
+                    // While a new query is pending, the selection belongs to the
+                    // old list; land the way the query's own refresh would.
+                    let stale = self.resultsAreStale
+                    let selectedID: String? = !stale && self.mode == .history
                         && self.items.indices.contains(self.selectedIndex)
                         ? self.items[self.selectedIndex].id : nil
-                    await self.refresh(resetSelection: false, followItemID: selectedID)
+                    await self.refresh(resetSelection: stale, followItemID: selectedID)
                 }
             } catch {
                 // Observation only fails if the database is gone.
@@ -201,6 +185,8 @@ public final class DrawerViewModel {
     public func stopLiveUpdates() {
         self.liveUpdateTask?.cancel()
         self.liveUpdateTask = nil
+        // A hidden drawer doesn't paste.
+        self.pendingAction = nil
     }
 
     public func toggleMode() {
@@ -210,16 +196,19 @@ public final class DrawerViewModel {
         self.pendingBrowserState = nil
         self.selectedIndex = 0
         self.multiSelection = []
-        self.searchTask?.cancel()
-        self.searchTask = Task { await self.refresh() }
+        self.reloadResults()
     }
 
+    /// Debounced refresh for a query edit. The cards stay on the previous
+    /// query until it lands, and a commit held for an earlier keystroke is
+    /// dropped: the user kept typing past it.
     public func scheduleSearch() {
+        self.resultsAreStale = true
+        self.pendingAction = nil
         Task { [searchChannel] in await searchChannel.send(()) }
     }
 
     public func applyBrowserState(_ state: ClipboardBrowserHandoff) {
-        self.searchTask?.cancel()
         self.mode = .history
         self.query = state.query
         self.browserFilter = state.filter
@@ -228,7 +217,22 @@ public final class DrawerViewModel {
         self.multiSelection = []
         self.closePalette()
         self.closePreview()
-        self.searchTask = Task { await self.refresh() }
+        self.reloadResults()
+    }
+
+    /// Refetches straight away, without the keystroke debounce, for inputs
+    /// that just changed: a summon, a mode toggle, a browser handoff, a jump.
+    /// The cards are stale until it lands, and a commit held for the old
+    /// inputs is dropped. `internal`: also called from `jump(toItemID:)` in
+    /// the multi-selection extension.
+    func reloadResults(followItemID: String? = nil, beforeFetch: (() async -> Void)? = nil) {
+        self.resultsAreStale = true
+        self.pendingAction = nil
+        self.searchTask?.cancel()
+        self.searchTask = Task {
+            await beforeFetch?()
+            await self.refresh(resetSelection: followItemID == nil, followItemID: followItemID)
+        }
     }
 
     /// Re-runs the current query. `internal`: also called from the
@@ -239,6 +243,11 @@ public final class DrawerViewModel {
         let mode = self.mode
         let filter = self.browserFilter
         let generation = self.showGeneration
+        // Results only land if nothing they were fetched for changed meanwhile.
+        let isCurrent = {
+            !Task.isCancelled && self.query == query && self.mode == mode
+                && self.browserFilter == filter && self.showGeneration == generation
+        }
         // Capture the multi-selected rows' identities before the list is
         // replaced, so a live update that inserts/removes rows moves the
         // selection with its items instead of leaving stale indices that would
@@ -251,43 +260,33 @@ public final class DrawerViewModel {
         do {
             switch mode {
             case .history:
-                let trimmed = query.trimmingCharacters(in: .whitespaces)
-                var results: [ClipItem]
-                if filter != ClipboardFilter() {
-                    results = try await self.store.browseHistory(query, filter: filter, limit: 100)
-                } else if trimmed.isEmpty {
-                    results = try await self.store.recent(limit: 100)
-                } else {
-                    results = try await self.store.search(query, limit: 100)
-                    // Semantic extras: meaning-based matches FTS missed.
-                    // Must satisfy the query's operators too.
-                    let parsed = ParsedQuery.parse(trimmed)
-                    if parsed.text.count >= 4 {
-                        let extras = await (try? self.store.semanticSearch(parsed.text, limit: 8)) ?? []
-                        let seen = Set(results.map(\.id))
-                        results += extras.filter { !seen.contains($0.id) && parsed.matches($0) }
-                    }
-                }
-                guard !Task.isCancelled, self.query == query, self.mode == mode,
-                      self.browserFilter == filter, self.showGeneration == generation else { return }
+                let results = try await self.store.queryHistory(query, filter: filter, limit: 100)
+                guard isCurrent() else { return }
                 self.items = results
+                if filter == ClipboardFilter(), query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    self.recentItems = results
+                }
             case .snippets:
                 let results = try await self.store.searchSnippets(query)
-                guard !Task.isCancelled, self.query == query, self.mode == mode,
-                      self.showGeneration == generation else { return }
+                guard isCurrent() else { return }
                 self.snippets = results
             }
-            self.restoreSelection(query: query, filter: filter, followItemID: followItemID,
-                                  priorMultiIDs: priorMultiIDs, resetSelection: resetSelection)
-            // A live update may have removed the item being previewed.
-            if self.previewState != .hidden, self.selectedItem == nil {
-                self.closePreview()
-            }
         } catch {
-            guard !Task.isCancelled, self.query == query, self.mode == mode,
-                  self.browserFilter == filter, self.showGeneration == generation else { return }
+            guard isCurrent() else { return }
             self.items = []
             self.snippets = []
+        }
+        self.restoreSelection(query: query, filter: filter, followItemID: followItemID,
+                              priorMultiIDs: priorMultiIDs, resetSelection: resetSelection)
+        // A live update may have removed the item being previewed.
+        if self.previewState != .hidden, self.selectedItem == nil {
+            self.closePreview()
+        }
+        // The cards match the query again: run the commit that waited for them.
+        self.resultsAreStale = false
+        if let action = self.pendingAction {
+            self.pendingAction = nil
+            self.performPanelAction(action)
         }
     }
 

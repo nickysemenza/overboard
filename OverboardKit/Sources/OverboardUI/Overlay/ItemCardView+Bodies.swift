@@ -191,30 +191,27 @@ extension ItemCardView {
         ClipItem.linkHost(fromPreview: self.item.previewText)
     }
 
-    /// Every card's footer: the relative copy time and use count, leading,
-    /// then compact metadata (char/line counts, file size, image
-    /// dimensions…) trailing when there is any. The absolute time is a
-    /// tooltip and lives in the accessibility label instead of cluttering
-    /// this row.
+    /// Every card's footer: the relative copy time (and use count, once the
+    /// clip has been reused), leading, then compact metadata (char/line
+    /// counts, file size, image dimensions…) trailing when there is any. The
+    /// absolute time and copy count are a tooltip and live in the
+    /// accessibility label instead of cluttering this row.
     var footer: some View {
         let now = self.referenceDate ?? .now
         let when = TimestampFormatter.relative(self.item.lastUsedAt, now: now, unitsStyle: .abbreviated)
         return VStack(spacing: 0) {
             Divider().opacity(0.25)
             HStack(spacing: 6) {
-                // Time + use count, as one unit: this is what the frecency
-                // order actually ranks on (ClipStore.frecencyOrderSQL), so
+                // Time + reuse count, as one unit: the time is what the strip
+                // is ordered by (most recently used first, after pins), so
                 // unlike metadataFooter it never yields to ViewThatFits below.
+                // A "×1" on every fresh clip would only take that room from
+                // the metadata.
                 HStack(spacing: 3) {
                     Text(when)
-                    if self.rankedAboveNewer {
-                        Image(systemName: "arrow.up")
-                            .foregroundStyle(Color.accentColor)
+                    if self.item.useCount > 1 {
+                        Text("×\(self.item.useCount)")
                     }
-                    // Always shown, not just when reused: a lone "×1" costs
-                    // nothing to read and makes the reused cards' "×4" legible
-                    // by contrast instead of only appearing once it matters.
-                    Text("×\(self.item.useCount)")
                 }
                 .fixedSize()
                 if let meta = self.item.metadataFooter {
@@ -250,15 +247,10 @@ extension ItemCardView {
             : String(localized: "Copied \(self.item.useCount) times", bundle: .module)
     }
 
-    /// Absolute copy time, how many times it's been copied, and — when the
-    /// frecency order lifted it above a newer item — a note saying so, so
-    /// hovering a card that looks out of place explains itself.
+    /// Absolute copy time and how many times it's been copied.
     private var footerHelpText: String {
-        var parts = [TimestampFormatter.absolute(self.item.lastUsedAt), self.copiedCountPhrase]
-        if self.rankedAboveNewer {
-            parts.append(String(localized: "ranked above newer items", bundle: .module))
-        }
-        return parts.joined(separator: ClipItem.metadataSeparator)
+        [TimestampFormatter.absolute(self.item.lastUsedAt), self.copiedCountPhrase]
+            .joined(separator: ClipItem.metadataSeparator)
     }
 
     /// Raw text yields lines to the title and summary when they're present.

@@ -9,30 +9,7 @@ extension OverlayController {
         // search field, so typing always filters.
         self.keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, let panel = self.panel, event.window === panel else { return event }
-            let focus = NativePanelKeyRouting.focus(in: panel)
-            if focus == .editor, self.viewModel.previewState == .editing {
-                return self.handleEditingKeyDown(event)
-            }
-            guard !NativePanelKeyRouting.shouldDefer(
-                keyCode: event.keyCode, modifiers: event.modifierFlags, focus: focus
-            ) else { return event }
-
-            // The palette owns the keyboard above everything else.
-            if self.viewModel.isPaletteOpen {
-                return self.handlePaletteKeyDown(event)
-            }
-
-            // Preview/edit modes own the keyboard before the normal model.
-            switch self.viewModel.previewState {
-            case .editing:
-                return self.handleEditingKeyDown(event)
-            case .viewing:
-                return self.handleViewingKeyDown(event)
-            case .hidden:
-                break
-            }
-
-            return self.handleMainKeyDown(event)
+            return self.handleKeyDown(event, focus: NativePanelKeyRouting.focus(in: panel))
         }
 
         // Click anywhere outside the panel dismisses.
@@ -54,6 +31,35 @@ extension OverlayController {
                 self?.hide()
             }
         }
+    }
+
+    /// One key-down in the drawer, given where focus sits: `nil` when the
+    /// drawer handled it, else the event for the focused control. `internal`
+    /// so tests can drive the keyboard model without a live event loop.
+    func handleKeyDown(_ event: NSEvent, focus: PanelKeyFocus) -> NSEvent? {
+        if focus == .editor, self.viewModel.previewState == .editing {
+            return self.handleEditingKeyDown(event)
+        }
+        guard !NativePanelKeyRouting.shouldDefer(
+            keyCode: event.keyCode, modifiers: event.modifierFlags, focus: focus
+        ) else { return event }
+
+        // The palette owns the keyboard above everything else.
+        if self.viewModel.isPaletteOpen {
+            return self.handlePaletteKeyDown(event)
+        }
+
+        // Preview/edit modes own the keyboard before the normal model.
+        switch self.viewModel.previewState {
+        case .editing:
+            return self.handleEditingKeyDown(event)
+        case .viewing:
+            return self.handleViewingKeyDown(event)
+        case .hidden:
+            break
+        }
+
+        return self.handleMainKeyDown(event)
     }
 
     func removeMonitors() {
@@ -214,25 +220,22 @@ extension OverlayController {
     }
 
     /// Arrow-key navigation; ⇧ extends the selection instead of moving it.
+    /// ↑/↓ step through the strip like ←/→, and they're the pair that keeps
+    /// working mid-search: with text in the field, ←/→ move the caret
+    /// (`NativePanelKeyRouting.shouldDefer`).
     private func handleNavigationKeys(_ event: NSEvent) -> Bool {
+        let delta: Int
         switch KeyCode(rawValue: event.keyCode) {
-        case .leftArrow: // ⇧ extends the selection
-            if event.modifierFlags.contains(.shift) {
-                self.viewModel.extendSelection(-1)
-            } else {
-                self.viewModel.moveSelection(-1)
-            }
-            return true
-        case .rightArrow: // ⇧ extends the selection
-            if event.modifierFlags.contains(.shift) {
-                self.viewModel.extendSelection(1)
-            } else {
-                self.viewModel.moveSelection(1)
-            }
-            return true
-        default:
-            return false
+        case .leftArrow, .upArrow: delta = -1
+        case .rightArrow, .downArrow: delta = 1
+        default: return false
         }
+        if event.modifierFlags.contains(.shift) {
+            self.viewModel.extendSelection(delta)
+        } else {
+            self.viewModel.moveSelection(delta)
+        }
+        return true
     }
 
     /// Per-item actions: ⌘P pin/unpin, ⌘⌫ delete.
