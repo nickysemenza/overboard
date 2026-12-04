@@ -148,9 +148,9 @@ struct LauncherCommitRoutingFileTests {
 
     /// A stale reopen (`clearQuery: true`) with no history opens to a blank bar.
     @Test func prepareForShowClearingResetsQueryAndResults() async {
-        Defaults[.launcherSearchHistory] = []
         let viewModel = await LauncherCommitRoutingFixtures.makeViewModel(rows: [.command(.version)])
-
+        // Other suites can write history while fixture setup suspends.
+        Defaults[.launcherSearchHistory] = []
         viewModel.prepareForShow(clearQuery: true)
         await viewModel.settle()
 
