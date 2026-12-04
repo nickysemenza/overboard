@@ -2,6 +2,7 @@
 // their existing OverboardMac import without a pbxproj package reference.
 @_exported import Defaults
 import Foundation
+import os
 import OverboardCore
 
 public nonisolated enum AppPreferenceStorage {
@@ -155,11 +156,49 @@ public nonisolated enum Preferences {
         AutoTransform.parseRules(Defaults[.autoTransformRules])
     }
 
+    /// Parsed launcher quicklinks. The launcher reads these on every
+    /// keystroke, so the parse is memoized on the raw preference text.
+    public static func currentQuicklinks() -> [Quicklink] {
+        self.quicklinks.value(for: Defaults[.launcherQuicklinks])
+    }
+
+    /// Parsed launcher app aliases, memoized like `currentQuicklinks()`.
+    public static func currentAppAliases() -> [String: String] {
+        self.appAliases.value(for: Defaults[.launcherAppAliases])
+    }
+
+    private static let quicklinks = MemoizedParse(Quicklink.parse)
+    private static let appAliases = MemoizedParse(AppMatcher.parseAliases)
+
     private static func bundleIDSet(_ raw: String) -> Set<String> {
         Set(
             raw.split(whereSeparator: \.isNewline)
                 .map { $0.trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty }
         )
+    }
+}
+
+/// Caches the last parse of a raw preference string, so a reader that runs on
+/// every keystroke pays for a parse only when the text actually changed.
+/// Safe to call from any executor; the parse runs under the lock, which is
+/// fine for the microsecond-scale line parsers it wraps.
+final nonisolated class MemoizedParse<Value: Sendable>: Sendable {
+    private let parse: @Sendable (String) -> Value
+    private let cache = OSAllocatedUnfairLock<(raw: String, value: Value)?>(initialState: nil)
+
+    init(_ parse: @escaping @Sendable (String) -> Value) {
+        self.parse = parse
+    }
+
+    func value(for raw: String) -> Value {
+        self.cache.withLock { cache in
+            if let cache, cache.raw == raw {
+                return cache.value
+            }
+            let value = self.parse(raw)
+            cache = (raw, value)
+            return value
+        }
     }
 }

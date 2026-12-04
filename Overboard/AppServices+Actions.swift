@@ -21,6 +21,18 @@ extension AppServices {
         self.actions.pasteString(text, into: target)
     }
 
+    /// ⌘↩ on a clip in the drawer or the launcher: copy it without pasting.
+    func copyClip(_ item: ClipItem) {
+        Task {
+            let outcome = await self.pasteback.copy(item)
+            if outcome == .copied {
+                HUDController.shared.flash("Copied — ⌘V to paste")
+            } else if outcome == .failed {
+                HUDController.shared.flash("Couldn't copy this item")
+            }
+        }
+    }
+
     /// Shared paste path: applies per-app plain-text rules, falls back to
     /// copy-only + HUD when Accessibility isn't granted.
     func pasteItem(

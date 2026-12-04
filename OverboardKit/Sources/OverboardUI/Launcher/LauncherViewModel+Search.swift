@@ -311,7 +311,7 @@ public extension LauncherViewModel {
     /// re-reading the usage defaults on every publication.
     private func rankedResults(_ candidates: [LauncherResult]) -> [LauncherResult] {
         self.activeSearchContext.sorted(
-            candidates, query: self.query, aliases: AppMatcher.parseAliases(Defaults[.launcherAppAliases])
+            candidates, query: self.query, aliases: Preferences.currentAppAliases()
         )
     }
 

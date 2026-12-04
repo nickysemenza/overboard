@@ -98,8 +98,8 @@ itself — `brew upgrade` is the update path.
   Settings → Files controls roots, exclusions, rebuilding, and indexing status.
   Indexing reads metadata only. Cloud files download only when **Download & Open**
   is chosen; selecting or highlighting a result does not read its contents.
-- **Clipboard browser**: the launcher opens in Clipboard scope; All, Files,
-  and Apps remain available. **Browse History** transfers the drawer's query,
+- **Clipboard browser**: the launcher's Clipboard scope (⌘3). **Browse
+  History** opens it from the drawer and transfers the drawer's query,
   selected clip, and target application. The content preview is optional. Filter by type,
   source app, date, or pins; OCR is searchable. Browsing groups by time, search
   ranks by relevance, and both views use the same history and paste-back service.

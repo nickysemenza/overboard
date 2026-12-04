@@ -19,15 +19,21 @@ extension AppServices {
         self.overlay.onCommitSnippet = { [weak self] snippet, target in
             self?.invokeSnippet(snippet, into: target, copyOnly: false)
         }
+        self.overlay.onCopyClip = { [weak self] item in
+            self?.copyClip(item)
+        }
+        self.overlay.onCopySnippet = { [weak self] snippet in
+            self?.invokeSnippet(snippet, into: nil, copyOnly: true)
+        }
+        self.overlay.beforeInitialRefresh = { [weak self] in
+            await self?.flushAndIngestPendingCapture()
+        }
 
         self.overlay.onCommitTransform = { [weak self] item, transform, target in
             guard let self else { return }
             Task {
                 guard let text = try? await self.store.plainText(for: item.id) else { return }
-                let outcome = await self.actions.pasteStringAndWait(transform.apply(to: text), into: target)
-                if outcome == .copied || outcome == .dispatched {
-                    try? await self.store.markUsed(id: item.id)
-                }
+                await self.pasteDerivedText(transform.apply(to: text), from: item, into: target)
             }
         }
 
@@ -49,16 +55,30 @@ extension AppServices {
                 HUDController.shared.flash("✨ \(transform.label)…", duration: .seconds(15))
                 do {
                     let result = try await AITransformer.apply(transform, to: text)
-                    let outcome = await self.actions.pasteStringAndWait(result, into: target)
-                    if outcome == .copied || outcome == .dispatched {
-                        try? await self.store.markUsed(id: item.id)
-                    }
+                    await self.pasteDerivedText(result, from: item, into: target)
                 } catch {
                     HUDController.shared.flash((error as? AIFailure)?.userMessage ?? AIFailure.other.userMessage)
                     self.logger.error("AI transform failed")
                 }
             }
         }
+    }
+
+    /// Pastes text derived from a clip (a transform or AI result) and counts
+    /// it as a use of that clip once it reached the clipboard.
+    private func pasteDerivedText(_ text: String, from item: ClipItem, into target: NSRunningApplication?) async {
+        let outcome = await self.actions.pasteStringAndWait(text, into: target)
+        if outcome == .copied || outcome == .dispatched {
+            try? await self.store.markUsed(id: item.id)
+        }
+    }
+
+    /// ⌘⇧↩ or the ⌘K "Add to Stack" entry on a launcher clip row. Reports the
+    /// stack's size in the same words as the drawer's Add All to Stack action.
+    private func addClipToStack(_ item: ClipItem) {
+        self.stack.push(item)
+        let count = self.stack.count
+        HUDController.shared.flash("\(count) \(count == 1 ? "item" : "items") on the stack — ⌥⌘V to paste")
     }
 
     func installLauncherCallbacks() {
@@ -72,9 +92,9 @@ extension AppServices {
         self.installLauncherCalendarCallbacks()
     }
 
-    /// Summon-time refresh (Spotify snapshot, running-app dots) and the
-    /// search-invalidation hooks that keep the launcher's rows fresh while
-    /// it's open.
+    /// Summon-time refresh (pending capture, Spotify snapshot, running-app
+    /// dots) and the search-invalidation hooks that keep the launcher's rows
+    /// fresh while it's open.
     private func installLauncherLifecycleCallbacks() {
         if !Self.isDemo {
             FileIndexService.shared.onChange = { [weak self] in
@@ -87,6 +107,9 @@ extension AppServices {
         }
         self.launcher.onShowDrawer = { [weak self] state, target in
             self?.overlay.showBrowserState(state: state, target: target)
+        }
+        self.launcherViewModel.beforeInitialRefresh = { [weak self] in
+            await self?.flushAndIngestPendingCapture()
         }
         // Reconcile the Spotify now-playing snapshot (its onChange only
         // refreshes an open panel, so a missed track change is caught here)
@@ -172,15 +195,10 @@ extension AppServices {
             }
         }
         self.launcher.onCopyClip = { [weak self] item in
-            guard let self else { return }
-            Task {
-                let outcome = await self.pasteback.copy(item)
-                if outcome == .copied {
-                    HUDController.shared.flash("Copied — ⌘V to paste")
-                } else if outcome == .failed {
-                    HUDController.shared.flash("Couldn't copy this item")
-                }
-            }
+            self?.copyClip(item)
+        }
+        self.launcher.onAddClipToStack = { [weak self] item in
+            self?.addClipToStack(item)
         }
         self.launcher.onPasteSnippet = { [weak self] snippet, target in
             self?.invokeSnippet(snippet, into: target, copyOnly: false)

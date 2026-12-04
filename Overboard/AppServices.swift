@@ -81,6 +81,10 @@ final class AppServices {
     )
     let runningApps = RunningApps()
     let stack = PasteStack()
+    /// The launcher's app and System Settings pane indexes, held here so
+    /// `start()` can scan them before the first ⌥Space instead of behind it.
+    let appIndex = AppIndex()
+    let settingsPaneIndex = SettingsPaneIndex()
 
     /// SwiftUI hands out `openWindow` only inside a view, but whether to show
     /// the Welcome window is decided in `applicationDidFinishLaunching`, before
@@ -145,13 +149,14 @@ final class AppServices {
         let calendar = CalendarSource()
         self.calendar = calendar
 
+        // Opens in All; Browse History (`showBrowser`) switches to Clipboard.
         let launcherViewModel = Self.makeLauncherViewModel(
             store: self.store,
             spotify: spotify,
             calendar: calendar,
+            indexes: (apps: self.appIndex, settingsPanes: self.settingsPaneIndex),
             pausedSnapshot: self.captureState.snapshot
         )
-        launcherViewModel.scope = .clipboard
         self.launcherViewModel = launcherViewModel
         self.launcher = LauncherPanelController(store: self.store, viewModel: launcherViewModel)
 
@@ -198,8 +203,22 @@ final class AppServices {
             self.registerHotkeys()
             self.observeSourcePreferences()
         }
+        self.prewarmPanels()
+    }
 
-        // Decode the emoji dataset off-main now so the first ⌃⌘Space is instant.
+    /// Pays each panel's first-summon cost at launch: the app and settings
+    /// scans, the launcher's hosting view, the drawer's view and recent list,
+    /// and the emoji dataset. Runs after every `install…Callbacks()`, because
+    /// the launcher's view captures `onAddClipToStack`, `onShowDrawer`, and
+    /// `onRunClipQuicklink` when it is built. Demo mode skips the drawer so
+    /// its first fetch can't cache a list `DemoSeed.populate` hasn't filled.
+    private func prewarmPanels() {
+        self.appIndex.warm()
+        self.settingsPaneIndex.warm()
+        self.launcher.prewarm()
+        if !Self.isDemo {
+            self.overlay.prewarm()
+        }
         self.emojiViewModel.warm()
     }
 
