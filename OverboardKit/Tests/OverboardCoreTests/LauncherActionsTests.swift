@@ -57,7 +57,7 @@ struct LauncherActionsTests {
 
     @Test func calculation() {
         let result = LauncherResult.calculation(input: "1+1", display: "2")
-        #expect(LauncherActions.actions(for: result) == [.copy, .paste])
+        #expect(LauncherActions.actions(for: result) == [.paste, .copy])
     }
 
     @Test func webSearch() throws {

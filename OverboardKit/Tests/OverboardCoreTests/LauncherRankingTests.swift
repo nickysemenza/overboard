@@ -161,6 +161,27 @@ struct LauncherRankingTests {
         #expect(SearchMatcher.match(query: "zz", title: "fuzz-test.swift") == nil)
     }
 
+    @Test func camelCaseWordsAndInitialsMatch() {
+        #expect(SearchMatcher.words(in: "DrawerViewModel.swift") == ["drawer", "view", "model", "swift"])
+        #expect(
+            SearchMatcher.words(in: "URLSession file2Name iPhone 1Password PDFs Straße")
+                == ["url", "session", "file2", "name", "iphone", "1password", "pdfs", "strasse"]
+        )
+        #expect(SearchMatcher.match(query: "view model", title: "DrawerViewModel.swift")?.tier == .words)
+        #expect(SearchMatcher.match(query: "dvm", title: "DrawerViewModel.swift")?.tier == .words)
+        // The extension isn't an initial, and folded-only text has no humps.
+        #expect(SearchMatcher.match(query: "rs", title: "Readme.swift") == nil)
+        #expect(SearchMatcher.PreparedQuery("dvm").tier(foldedTitle: "drawerviewmodel.swift", foldedContext: "") == nil)
+    }
+
+    @Test func appTypoTheWordMatcherMissesStillRanksFuzzy() {
+        let chrome = LauncherResult.app(
+            name: "Google Chrome", url: URL(fileURLWithPath: "/Applications/Google Chrome.app")
+        )
+        #expect(SearchMatcher.match(query: "googlechrome", title: "Google Chrome") == nil)
+        #expect(LauncherRanking.match(for: chrome, query: "googlechrome").tier == .fuzzy)
+    }
+
     @Test func unicodeHighlightsReferToOriginalText() {
         let text = "👋 Café résumé.pdf"
         let match = SearchMatcher.match(query: "cafe resume", title: text)

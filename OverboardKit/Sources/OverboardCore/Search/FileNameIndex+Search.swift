@@ -69,9 +69,7 @@ extension FileNameIndex {
             // than scoring every file sharing one common path trigram.
             let match = indexedTokens.map { "\"\($0)\"" }.joined(separator: " AND ")
             let direct = try Self.retrieveFTS(match, tokens: tokens, in: database)
-            let validated = direct.filter {
-                prepared.tier(foldedTitle: $0.foldedName, foldedContext: $0.foldedPath) != nil
-            }
+            let validated = direct.filter { prepared.tier(for: $0) != nil }
             if validated.count >= limit {
                 return direct
             }
@@ -185,9 +183,7 @@ extension FileNameIndex {
         // Provider order is the shared ranking's last tiebreak; pre-sorting
         // keeps the old shorter-name, newer, then path order for exact ties.
         let rows = candidates.compactMap { file -> (file: IndexedFile, tier: SearchMatch.Tier)? in
-            guard seen.insert(file.path).inserted,
-                  let tier = prepared.tier(foldedTitle: file.foldedName, foldedContext: file.foldedPath)
-            else { return nil }
+            guard seen.insert(file.path).inserted, let tier = prepared.tier(for: file) else { return nil }
             return (file, tier)
         }.sorted { left, right in
             if left.file.name.count != right.file.name.count {
@@ -200,5 +196,13 @@ extension FileNameIndex {
         }
         let ranked = LauncherRanking.ranked(rows.map { ($0.file.result, $0.tier) }, query: query, context: context)
         return Array(ranked.prefix(max(limit, 0)))
+    }
+}
+
+private extension SearchMatcher.PreparedQuery {
+    /// The persisted folded columns plus the raw name and path, whose casing
+    /// carries the CamelCase word boundaries folding erases.
+    func tier(for file: IndexedFile) -> SearchMatch.Tier? {
+        self.tier(title: file.name, foldedTitle: file.foldedName, context: file.path, foldedContext: file.foldedPath)
     }
 }

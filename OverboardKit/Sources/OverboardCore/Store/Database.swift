@@ -217,13 +217,11 @@ enum Migrations {
         // every hot-path query already restricts to, and stay small as
         // history churns through `purge`.
         //
-        // The frecency ORDER BY (`recent()`, `purge`'s victim selection) sorts
-        // by a computed expression (`julianday(lastUsedAt) + 0.04*min(...)`),
-        // which SQLite can't satisfy from a plain column index — that's
-        // covered by `EXPLAIN QUERY PLAN` tests in
-        // OverboardCoreTests/QueryPlanTests.swift rather than a new index
-        // here, per the plan: don't add an expression index unless it
-        // demonstrably changes the plan.
+        // The shared `isPinned DESC, lastUsedAt DESC` order still sorts the
+        // filtered rows wherever pins can appear (`recent()`); `purge`'s
+        // unpinned-only cut walks `item_live_recent` in order. Both are
+        // pinned by `EXPLAIN QUERY PLAN` tests in
+        // OverboardCoreTests/QueryPlanTests.swift.
         migrator.registerMigration("v6-live-item-indexes") { db in
             try db.execute(sql: """
             CREATE INDEX item_live_recent

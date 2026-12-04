@@ -64,22 +64,10 @@ public actor ClipStore {
 
     // MARK: - Shared query ordering
 
-    /// Pins first, then a gentle frecency blend: recency plus a capped bonus for
-    /// reuse (`useCount`), so items you paste over and over stop scrolling away.
-    /// The bonus is in julian days and saturates at useCount 8 (~7.7h of lift):
-    /// an item reused 4+ times in the last few hours can legitimately outrank a
-    /// single fresher copy — that's the design, not a mis-sort — but the cap
-    /// bounds how far reuse alone can reach, so it never buries something
-    /// pasted moments ago under a stale-but-frequent item. `DrawerViewModel`'s
-    /// `StripEntry` flags this case for the card strip so a reorder like that
-    /// reads as intentional instead of looking like a stray pin. `min(a, b)`
-    /// is core SQLite (no math extension needed).
-    ///
-    /// Shared by ClipStore+Search.swift (`recent`, `search`),
-    /// ClipStore+Maintenance.swift (`purge`), ClipStore+Archive.swift
-    /// (`exportableIDs`), and `observeRecent` below.
-    static let frecencyOrderSQL =
-        "isPinned DESC, (julianday(lastUsedAt) + 0.04 * min(useCount, 8)) DESC"
+    /// Pins first, then strictly most recently used. Every listing (`recent`,
+    /// `observeRecent`, filtered `search`/`browseHistory`) and `purge`'s
+    /// retention cut share it, so what the drawer shows is what survives.
+    static let chronologicalOrderSQL = "isPinned DESC, lastUsedAt DESC"
 
     // MARK: - Ingest
 
@@ -391,7 +379,7 @@ public actor ClipStore {
             .tracking { db in
                 try ClipItem
                     .filter(sql: "deletedAt IS NULL")
-                    .order(sql: Self.frecencyOrderSQL)
+                    .order(sql: Self.chronologicalOrderSQL)
                     .limit(limit)
                     .fetchAll(db)
             }

@@ -74,9 +74,21 @@ public extension ClipStore {
         try await self.dbWriter.read { db in
             try ClipItem
                 .filter(sql: "deletedAt IS NULL")
-                .order(sql: Self.frecencyOrderSQL)
+                .order(sql: Self.chronologicalOrderSQL)
                 .limit(limit)
                 .fetchAll(db)
+        }
+    }
+
+    /// Source apps of live items, alphabetical, for the clipboard browser's
+    /// app filter: one query, where `libraryStats` runs four full scans.
+    func distinctSources(limit: Int = 100) async throws -> [String] {
+        try await self.dbWriter.read { db in
+            try String.fetchAll(db, sql: """
+            SELECT DISTINCT sourceAppName FROM item
+            WHERE deletedAt IS NULL AND sourceAppName IS NOT NULL AND sourceAppName != ''
+            ORDER BY sourceAppName COLLATE NOCASE LIMIT ?
+            """, arguments: [limit])
         }
     }
 
@@ -128,138 +140,133 @@ public extension ClipStore {
     }
 
     /// FTS search ranked by bm25 blended with recency. The query may carry
-    /// `kind:` / `app:` / `category:` operators (see ParsedQuery).
+    /// `kind:` / `app:` / `category:` operators (see ParsedQuery). Unlike
+    /// `browseHistory`, secrets stay listed, and a query with no searchable
+    /// text or operators falls back to `recent`.
     func search(_ query: String, limit: Int = 100) async throws -> [ClipItem] {
         let state = self.searchSignposter.beginInterval("ClipStore.search")
         defer { self.searchSignposter.endInterval("ClipStore.search", state) }
         let parsed = ParsedQuery.parse(query)
         let match = FTSQuery.match(for: parsed.text)
-
         guard match != nil || parsed.hasFilters else { return try await self.recent(limit: limit) }
-
-        var conditions = ["item.deletedAt IS NULL"]
-        // Optional element type so `StatementArguments(_:)` below resolves to the
-        // non-failable initializer without a contextual type to steer it.
-        var arguments: [(any DatabaseValueConvertible)?] = []
-        if let literal = SearchMatcher.literalTerm(parsed.text) {
-            conditions.append("instr(LOWER(item.searchText), ?) > 0")
-            arguments.append(literal)
-        }
-        if let kind = parsed.kind {
-            conditions.append("item.kind = ?")
-            arguments.append(kind.rawValue)
-        }
-        if let app = parsed.app {
-            conditions.append("(LOWER(item.sourceAppName) LIKE ? OR LOWER(item.sourceBundleID) LIKE ?)")
-            let needle = "%\(app.lowercased())%"
-            arguments.append(needle)
-            arguments.append(needle)
-        }
-        if let category = parsed.category {
-            conditions.append("item.category = ?")
-            arguments.append(category)
-        }
-
-        let sql: String
-        if let match {
-            sql = """
-            SELECT item.*
-            FROM item
-            JOIN item_fts ON item_fts.rowid = item.rowid
-            WHERE item_fts MATCH ? AND \(conditions.joined(separator: " AND "))
-            ORDER BY bm25(item_fts)
-                   + (julianday('now') - julianday(item.lastUsedAt)) * 0.05
-            LIMIT ?
-            """
-            arguments.insert(match, at: 0)
-        } else {
-            // Filters only ("kind:image") — filtered frecency listing.
-            sql = """
-            SELECT item.* FROM item
-            WHERE \(conditions.joined(separator: " AND "))
-            ORDER BY \(Self.frecencyOrderSQL)
-            LIMIT ?
-            """
-        }
-        arguments.append(limit)
-
-        // `arguments` is an array of existentials; bind it before the closure so
-        // only the `Sendable` StatementArguments crosses into GRDB's reader.
-        let bound = StatementArguments(arguments)
-        return try await self.dbWriter.read { db in
-            try ClipItem.fetchAll(db, sql: sql, arguments: bound)
-        }
+        let filters = Self.historyFilters(parsed: parsed, filter: ClipboardFilter(), includeSecrets: true)
+        return try await self.fetchHistory(match: match, filters: filters, limit: limit)
     }
 
     /// Browser filters are applied before LIMIT, including OCR-backed FTS hits.
+    /// Never lists secrets. Text with no searchable term ("---") matches
+    /// nothing; no text at all is the filtered chronological listing.
     func browseHistory(_ query: String, filter: ClipboardFilter = ClipboardFilter(),
                        limit: Int = 200) async throws -> [ClipItem]
     {
         let parsed = ParsedQuery.parse(query)
         let match = FTSQuery.match(for: parsed.text)
-        var (conditions, arguments) = Self.browseConditions(parsed: parsed, filter: filter)
+        guard match != nil || parsed.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
+        let filters = Self.historyFilters(parsed: parsed, filter: filter, includeSecrets: false)
+        return try await self.fetchHistory(match: match, filters: filters, limit: limit)
+    }
 
-        let join: String
-        let order: String
+    /// The clipboard-history query the drawer and the launcher share. No text
+    /// and no filters is `recent` (pins first, secrets included, as the drawer
+    /// lists them); anything else is `browseHistory`, topped up with
+    /// on-device semantic matches FTS missed (`semanticSearch`, text of four
+    /// or more characters) that pass the same filters. Never exceeds `limit`.
+    func queryHistory(
+        _ query: String,
+        filter: ClipboardFilter = ClipboardFilter(),
+        limit: Int = 100,
+        includeSemantic: Bool = true
+    ) async throws -> [ClipItem] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if filter == ClipboardFilter(), trimmed.isEmpty {
+            return try await self.recent(limit: limit)
+        }
+        var results = try await self.browseHistory(trimmed, filter: filter, limit: limit)
+        var parsed = ParsedQuery.parse(trimmed)
+        guard includeSemantic, parsed.text.count >= 4, results.count < limit else { return results }
+        // As in `browseHistory`'s SQL, the browser's kind filter overrides a typed `kind:`.
+        parsed.kind = filter.kind ?? parsed.kind
+        let seen = Set(results.map(\.id))
+        let extras = await (try? self.semanticSearch(parsed.text, limit: 8)) ?? []
+        results += extras
+            .filter { !seen.contains($0.id) && parsed.matches($0) && filter.matches($0) }
+            .prefix(limit - results.count)
+        return results
+    }
+
+    /// WHERE clauses shared by `search` and `browseHistory`, with their
+    /// arguments in bind order.
+    private struct HistoryFilters {
+        var conditions = ["item.deletedAt IS NULL"]
+        /// Optional element type so `StatementArguments(_:)` resolves to the
+        /// non-failable initializer without a contextual type to steer it.
+        var arguments: [(any DatabaseValueConvertible)?] = []
+
+        mutating func add(_ condition: String, _ values: (any DatabaseValueConvertible)?...) {
+            self.conditions.append(condition)
+            self.arguments += values
+        }
+    }
+
+    /// Typed operators plus the browser's `filter`. The browser's kind wins
+    /// over a typed `kind:`; `app:` matches name or bundle ID, `filter.source`
+    /// the exact app name.
+    private static func historyFilters(
+        parsed: ParsedQuery, filter: ClipboardFilter, includeSecrets: Bool
+    ) -> HistoryFilters {
+        var filters = HistoryFilters()
+        if !includeSecrets {
+            filters.add("item.isSecret = 0")
+        }
+        if let literal = SearchMatcher.literalTerm(parsed.text) {
+            filters.add("instr(LOWER(item.searchText), ?) > 0", literal)
+        }
+        if let kind = filter.kind ?? parsed.kind {
+            filters.add("item.kind = ?", kind.rawValue)
+        }
+        if let source = filter.source {
+            filters.add("item.sourceAppName = ?", source)
+        }
+        if let app = parsed.app {
+            let needle = "%\(app.lowercased())%"
+            filters.add("(LOWER(item.sourceAppName) LIKE ? OR LOWER(item.sourceBundleID) LIKE ?)", needle, needle)
+        }
+        if let category = parsed.category {
+            filters.add("item.category = ?", category)
+        }
+        if let since = filter.period.cutoff() {
+            filters.add("item.lastUsedAt >= ?", since)
+        }
+        if filter.pinnedOnly {
+            filters.add("item.isPinned = 1")
+        }
+        return filters
+    }
+
+    /// FTS hits rank by bm25 blended with recency; without a match it is the
+    /// filtered chronological listing.
+    private func fetchHistory(match: String?, filters: HistoryFilters, limit: Int) async throws -> [ClipItem] {
+        var arguments = filters.arguments
+        let conditions = filters.conditions.joined(separator: " AND ")
+        let sql: String
         if let match {
-            join = "JOIN item_fts ON item_fts.rowid = item.rowid"
-            conditions.insert("item_fts MATCH ?", at: 0)
             arguments.insert(match, at: 0)
-            order = "bm25(item_fts), item.lastUsedAt DESC"
+            sql = """
+            SELECT item.* FROM item JOIN item_fts ON item_fts.rowid = item.rowid
+            WHERE item_fts MATCH ? AND \(conditions)
+            ORDER BY bm25(item_fts) + (julianday('now') - julianday(item.lastUsedAt)) * 0.05
+            LIMIT ?
+            """
         } else {
-            guard parsed.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
-            join = ""
-            order = "item.lastUsedAt DESC"
+            sql = "SELECT item.* FROM item WHERE \(conditions) ORDER BY \(Self.chronologicalOrderSQL) LIMIT ?"
         }
         arguments.append(limit)
-        let sql = """
-        SELECT item.* FROM item \(join) \
-        WHERE \(conditions.joined(separator: " AND ")) ORDER BY \(order) LIMIT ?
-        """
+        // Bind before the closure so only the `Sendable` StatementArguments
+        // crosses into GRDB's reader.
         let bound = StatementArguments(arguments)
         return try await self.dbWriter.read { db in
             try ClipItem.fetchAll(db, sql: sql, arguments: bound)
         }
-    }
-
-    /// Builds `browseHistory`'s non-FTS WHERE conditions and their bound
-    /// arguments (kind/source/app/category/period/pinned). Split out to keep
-    /// `browseHistory` itself within the function-length limit.
-    private static func browseConditions(
-        parsed: ParsedQuery, filter: ClipboardFilter
-    ) -> (conditions: [String], arguments: [(any DatabaseValueConvertible)?]) {
-        var conditions = ["item.deletedAt IS NULL", "item.isSecret = 0"]
-        // Optional element type so `StatementArguments(_:)` below resolves to the
-        // non-failable initializer without a contextual type to steer it.
-        var arguments: [(any DatabaseValueConvertible)?] = []
-        if let literal = SearchMatcher.literalTerm(parsed.text) {
-            conditions.append("instr(LOWER(item.searchText), ?) > 0")
-            arguments.append(literal)
-        }
-        if let kind = filter.kind ?? parsed.kind {
-            conditions.append("item.kind = ?")
-            arguments.append(kind.rawValue)
-        }
-        if let source = filter.source {
-            conditions.append("item.sourceAppName = ?")
-            arguments.append(source)
-        }
-        if let app = parsed.app {
-            conditions.append("(LOWER(item.sourceAppName) LIKE ? OR LOWER(item.sourceBundleID) LIKE ?)")
-            arguments += ["%\(app.lowercased())%", "%\(app.lowercased())%"]
-        }
-        if let category = parsed.category {
-            conditions.append("item.category = ?")
-            arguments.append(category)
-        }
-        if let since = filter.period.cutoff() {
-            conditions.append("item.lastUsedAt >= ?")
-            arguments.append(since)
-        }
-        if filter.pinnedOnly {
-            conditions.append("item.isPinned = 1")
-        }
-        return (conditions, arguments)
     }
 
     /// FTS match excerpts for many items in one round trip — the launcher used
