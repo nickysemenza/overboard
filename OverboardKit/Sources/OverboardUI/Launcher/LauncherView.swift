@@ -52,7 +52,7 @@ public struct LauncherView: View {
                         result: self.viewModel.selectedResult,
                         store: self.store,
                         query: self.viewModel.query,
-                        onOpen: { self.viewModel.performPanelCommit(.paste) }
+                        onOpen: { self.viewModel.commit() }
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }

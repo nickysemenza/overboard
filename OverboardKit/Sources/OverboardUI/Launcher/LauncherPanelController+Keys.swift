@@ -51,15 +51,16 @@ extension LauncherPanelController {
     }
 
     /// The ⌘K palette owns the keyboard while open (mirrors the drawer): esc
-    /// closes only the palette, ↑/↓ move its selection, ↩ runs it. Otherwise
-    /// ⌘1-4 switch scope and the rest of the key map applies
-    /// (`handleMainKeyDown`). Returns `nil` to consume the event, or the
-    /// event itself to fall through to the text field.
+    /// closes only the palette, ↑/↓ move its selection, ↩ runs it, and Tab
+    /// moves focus natively. Otherwise ⌘1-4 switch scope and the rest of the
+    /// key map applies (`handleMainKeyDown`). Returns `nil` to consume the
+    /// event, or the event itself to fall through to the text field.
     private func handleKeyDown(_ event: NSEvent) -> NSEvent? {
         guard let panel else { return event }
         let focus = NativePanelKeyRouting.focus(in: panel)
         guard !NativePanelKeyRouting.shouldDefer(
-            keyCode: event.keyCode, modifiers: event.modifierFlags, focus: focus
+            keyCode: event.keyCode, modifiers: event.modifierFlags, focus: focus,
+            allowsTabCycling: !self.viewModel.isPaletteOpen
         ) else { return event }
         if self.viewModel.isPaletteOpen {
             return self.handlePaletteKeyDown(event)
@@ -117,12 +118,12 @@ extension LauncherPanelController {
             self.viewModel.moveSelection(1)
             return nil
         case .delete where event.modifierFlags.contains(.command): // ⌘⌫
-            // Delete the highlighted recent search; fall through to normal
-            // text editing when the selected row isn't a recent.
-            return self.viewModel.deleteSelectedRecent() ? nil : event
+            // Delete the highlighted recent search or Clipboard-scope clip;
+            // fall through to normal text editing for any other row.
+            return self.viewModel.deleteSelectedItem() ? nil : event
         case .returnKey, .keypadEnter:
-            guard let action = PanelActionID.commit(for: event.modifierFlags) else { return event }
-            self.viewModel.performPanelCommit(action, onAddClipToStack: self.onAddClipToStack)
+            guard let modifier = LauncherViewModel.CommitModifier(flags: event.modifierFlags) else { return event }
+            self.commitSelection(modifier: modifier)
             return nil
         case .tab: // cycles the scope bar instead of moving focus
             self.viewModel.cycleScope(event.modifierFlags.contains(.shift) ? -1 : 1)
@@ -174,5 +175,20 @@ extension LauncherPanelController {
     private func setPaletteOpen(_ open: Bool) {
         guard open != self.viewModel.isPaletteOpen else { return }
         self.viewModel.togglePalette()
+    }
+}
+
+extension LauncherViewModel.CommitModifier {
+    /// The Return chord for these modifier flags. Nil for chords the launcher
+    /// doesn't bind (⌃↩, ⌘⌥↩, …), which fall through to the text field.
+    init?(flags: NSEvent.ModifierFlags) {
+        switch NativePanelKeyRouting.modifiers(flags) {
+        case []: self = .none
+        case .command: self = .command
+        case .option: self = .option
+        case .shift: self = .shift
+        case [.command, .shift]: self = .commandShift
+        default: return nil
+        }
     }
 }

@@ -39,24 +39,18 @@ enum LauncherPaletteEntry: Identifiable, Equatable {
 }
 
 public extension LauncherViewModel {
+    /// Runs one of the actions the drawer and launcher share, by identity:
+    /// Paste, Copy, Paste as Plain Text and Preview when the selected row
+    /// offers them, Add to Stack on a clip. The ⌘K palette's shared entries
+    /// land here; Return chords resolve positionally in `commit(modifier:)`.
     func performPanelCommit(_ action: PanelActionID, onAddClipToStack: ((ClipItem) -> Void)? = nil) {
         guard !self.resultsAreStale, let result = self.selectedResult else { return }
-        switch action {
-        case .stack:
+        if action == .stack {
             if case let .clip(item) = result {
                 onAddClipToStack?(item)
             }
-        case .plainPaste:
-            if self.selectedActions.contains(.pastePlain) {
-                self.perform(.pastePlain)
-            }
-        case .paste:
-            self.perform(self.selectedActions.contains(.paste) ? .paste : self.primaryAction ?? .open)
-        case .copy:
-            if let copyAction = self.selectedActions.first(where: { [.copy, .copyLink, .copyPath].contains($0) }) {
-                self.perform(copyAction)
-            }
-        case .preview: self.togglePreview()
+        } else if let match = self.selectedActions.first(where: { $0.panelActionID == action }) {
+            self.perform(match)
         }
     }
 

@@ -242,9 +242,10 @@ public final class LauncherPanelController {
         }
     }
 
-    /// Same path as pressing ↩ / ⌘↩ / ⌥↩ — used by the debug hooks.
+    /// Same path as pressing a Return chord; the key monitor and the debug
+    /// hooks both land here.
     public func commitSelection(modifier: LauncherViewModel.CommitModifier = .none) {
-        self.viewModel.commit(modifier: modifier)
+        self.viewModel.commit(modifier: modifier, onAddClipToStack: self.onAddClipToStack)
     }
 
     /// Same path as typing into the field — used by the debug hooks.
@@ -299,12 +300,12 @@ public final class LauncherPanelController {
         panel.setFrame(self.frame(on: self.screenWithMouse()), display: false)
         panel.makeKeyAndOrderFront(nil)
         panel.contentView?.layoutSubtreeIfNeeded()
-        // Preserved text refocuses select-all by default; drop the caret at the
-        // end so the next keystroke appends instead of replacing. The field
-        // editor only exists once SwiftUI begins editing, so defer a tick.
+        // Select resumed text: typing replaces the old query, while ↩ or →
+        // keeps it. The field editor only exists once SwiftUI begins editing,
+        // so defer a tick.
         DispatchQueue.main.async { [weak panel] in
             guard let editor = panel?.fieldEditor(false, for: nil) as? NSTextView else { return }
-            editor.selectedRange = NSRange(location: editor.string.count, length: 0)
+            editor.selectedRange = NSRange(location: 0, length: (editor.string as NSString).length)
             // Overboard never activates (nonactivating panel + accessory app),
             // so AppKit draws text selection "unemphasized" — a faint gray
             // that's invisible on the dark glass. Pinning the emphasized

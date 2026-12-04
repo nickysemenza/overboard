@@ -16,16 +16,68 @@ struct LauncherCommitRoutingClipTests {
 
         var pasted: [(String, PasteMode)] = []
         var copied: [String] = []
+        var stacked: [String] = []
         viewModel.onPasteClip = { pasted.append(($0.id, $1)) }
         viewModel.onCopyClip = { copied.append($0.id) }
 
         viewModel.commit()
         viewModel.commit(modifier: .option)
         viewModel.commit(modifier: .command)
+        viewModel.commit(modifier: .shift)
+        viewModel.commit(modifier: .commandShift) { stacked.append($0.id) }
 
-        #expect(pasted.map(\.0) == [item.id, item.id])
-        #expect(pasted.map(\.1) == [.full, .plainText])
+        #expect(pasted.map(\.0) == [item.id, item.id, item.id])
+        #expect(pasted.map(\.1) == [.full, .plainText, .plainText])
         #expect(copied == [item.id])
+        #expect(stacked == [item.id])
+    }
+
+    /// ⌘⌫ in Clipboard scope deletes the selected clip, dropping its row
+    /// before the store round-trip; elsewhere a clip row leaves ⌘⌫ to the field.
+    @Test(.timeLimit(.minutes(1))) func commandDeleteRemovesTheSelectedClipboardClip() async throws {
+        let store = try Fixtures.store()
+        for text in ["keep this clip", "delete this clip"] {
+            _ = try await store.ingest(Fixtures.textSnapshot(text))
+        }
+        let viewModel = LauncherViewModel(secondaryProviders: [], clipboardStore: store, defaultClipboard: true)
+        viewModel.scheduleSearch()
+        await viewModel.settle()
+        let doomed = try #require(viewModel.results.firstIndex {
+            if case let .clip(item) = $0 {
+                item.previewText == "delete this clip"
+            } else {
+                false
+            }
+        })
+        viewModel.select(at: doomed)
+        let doomedID = viewModel.selectedResult?.id
+
+        #expect(viewModel.deleteSelectedItem())
+        #expect(viewModel.results.count == 1)
+        #expect(!viewModel.results.contains { $0.id == doomedID })
+        while try await store.recent(limit: 10).count > 1 {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+
+        let elsewhere = await LauncherCommitRoutingFixtures.makeViewModel(rows: [.clip(Fixtures.item(preview: "x"))])
+        #expect(!elsewhere.deleteSelectedItem())
+        #expect(elsewhere.results.count == 2)
+    }
+
+    /// `beforeInitialRefresh` lands before the summon's first clipboard read,
+    /// so a capture still pending when the panel opens makes the first list.
+    @Test func summonFlushesPendingCapturesBeforeTheFirstClipboardRead() async throws {
+        let store = try Fixtures.store()
+        let viewModel = LauncherViewModel(
+            secondaryProviders: [], clipboardStore: store, secondaryDebounceInterval: .zero, defaultClipboard: true
+        )
+        viewModel.beforeInitialRefresh = {
+            try? await Task.sleep(for: .milliseconds(50))
+            _ = try? await store.ingest(Fixtures.textSnapshot("copied just before the summon"))
+        }
+        viewModel.prepareForShow(clearQuery: true)
+        await viewModel.settle()
+        #expect(viewModel.results.count == 1)
     }
 
     @Test func performOpensLinkClip() async {

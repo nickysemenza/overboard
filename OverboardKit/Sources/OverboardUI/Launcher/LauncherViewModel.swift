@@ -8,16 +8,20 @@ import OverboardMac
 /// keystroke, indexed file rows merged by relevance as they arrive.
 ///
 /// The implementation is split across extensions in this directory:
-/// `LauncherViewModel+Search.swift` (the keystroke-to-results pipeline and
-/// search history), `LauncherViewModel+Commit.swift` (row actions and
+/// `LauncherViewModel+Search.swift` (the keystroke-to-results pipeline),
+/// `LauncherViewModel+History.swift` (search history and ⌘⌫),
+/// `LauncherViewModel+Commit.swift` (row actions, Return chords and
 /// `perform`/`commit`), and `LauncherViewModel+Palette.swift` (the ⌘K action
 /// palette). Several stored properties below are `internal` rather than
 /// `private` purely so those extensions — in other files — can read/write
 /// them; none of that widening reaches past this module's public API.
 @Observable
 public final class LauncherViewModel {
+    /// A Return chord. ↩, ⌘↩ and ⌥↩ run the selected row's actions 0, 1 and 2
+    /// (the `LauncherActions.hint(at:)` order); ⇧↩ pastes as plain text and
+    /// ⌘⇧↩ adds a clip to the paste stack. `commitTarget(for:)` is the map.
     public enum CommitModifier: Sendable {
-        case none, command, option
+        case none, command, option, shift, commandShift
     }
 
     /// How an "Ask AI" row delivers its result: ↩ pastes into the target app,
@@ -95,6 +99,8 @@ public final class LauncherViewModel {
 
     public func select(at index: Int) {
         guard self.results.indices.contains(index) else { return }
+        // A Return queued for the automatic pick no longer applies.
+        self.pendingCommit = nil
         self.userSelected = true
         self.selectedIndex = index
     }
@@ -105,9 +111,12 @@ public final class LauncherViewModel {
         self.observationTask?.cancel()
         self.observationTask = Task { [weak self] in
             do {
+                // The first value arrives as observation starts, so this also
+                // loads the source list once per summon.
                 for try await _ in clipboardStore.observeRecent() {
                     guard !Task.isCancelled, let self else { return }
                     self.scheduleSearch(preserveSelection: true)
+                    self.refreshSources()
                 }
             } catch {
                 self?.statusMessage = "Clipboard updates paused. Reopen to try again."
@@ -117,6 +126,8 @@ public final class LauncherViewModel {
 
     public func stopObserving() {
         self.searchIsActive = false
+        self.pendingCommit = nil
+        self.initialRefreshTask = nil
         self.searchGeneration += 1
         self.observationTask?.cancel()
         self.observationTask = nil
@@ -193,11 +204,20 @@ public final class LauncherViewModel {
     /// don't wire that snapshot up.
     public var runningAppPaths: Set<String> = []
 
-    /// Rows pinned under every result list (the Spotify now-playing footer).
-    /// Evaluated on each `setResults` pass, so it covers the empty-query recents
-    /// branch, the instant pass, and the debounced splice with one seam — the
-    /// row lands last (after the web row) in every query state.
+    /// Ambient rows pinned under the empty All view (the up-next calendar
+    /// event, the Spotify now-playing row), after the recents. Evaluated on
+    /// each `setResults` pass; a non-empty query leaves them out, so a search
+    /// lists only what it matched.
     public var pinnedResults: () -> [LauncherResult] = { [] }
+
+    /// Awaited before the first clipboard read of each summon, so a capture
+    /// still pending in the clipboard monitor makes the first list. Wired by
+    /// the app layer; nil in tests and previews.
+    public var beforeInitialRefresh: (() async -> Void)?
+    /// This summon's `beforeInitialRefresh` run, started by `prepareForShow`
+    /// and awaited by every clipboard-reading pass until the panel hides.
+    var initialRefreshTask: Task<Void, Never>?
+    var sourcesTask: Task<Void, Never>?
 
     let instantRouter: QueryRouter
     let secondaryProviders: [any LauncherProvider]
@@ -209,9 +229,12 @@ public final class LauncherViewModel {
     var activeSearchContext = LauncherSearchContext()
     /// True between a keystroke and the first `setResults` for that query.
     /// The previous list stays on screen for continuity, but it belongs to an
-    /// older query, so `perform` must not act on it — ↩ pressed in that window
-    /// is dropped, exactly as it was when the list used to be blanked.
+    /// older query, so `perform` must not act on it; ↩ pressed in that window
+    /// waits in `pendingCommit` for the new results instead.
     var resultsAreStale = false
+    /// A Return chord pressed before its query settled, run by `finishSearch`
+    /// once it does. See `commit(modifier:onAddClipToStack:)`.
+    var pendingCommit: PendingCommit?
 
     /// The instant pass's rows, cached so the debounced secondary pass can
     /// splice its own results in without redoing the (cheap but not free)
@@ -253,7 +276,7 @@ public final class LauncherViewModel {
         // tests/previews don't light it up; AppServices injects the real gate.
         askAIProvider: AskAIProvider = AskAIProvider(isAvailable: { false }),
         // Zero in tests that need the secondary pass to land immediately.
-        secondaryDebounceInterval: Duration = .milliseconds(120),
+        secondaryDebounceInterval: Duration = .milliseconds(20),
         defaultClipboard: Bool = false
     ) {
         self.clipboardStore = clipboardStore

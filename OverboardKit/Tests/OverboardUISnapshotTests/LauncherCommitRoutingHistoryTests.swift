@@ -43,9 +43,9 @@ struct LauncherCommitRoutingHistoryTests {
 
     // MARK: - Spotify now-playing (pinned footer)
 
-    /// The pinned row trails the list on a non-empty query, landing after the
-    /// standing web row even once the debounced secondary providers splice in.
-    @Test func nowPlayingPinsAfterWebRow() async {
+    /// Pinned ambient rows belong to the empty home view: a search lists only
+    /// what it matched, ending with the standing web row.
+    @Test func nowPlayingStaysOutOfSearches() async {
         let clip = Fixtures.item(preview: "deploy checklist")
         let viewModel = LauncherViewModel(
             instantProviders: [],
@@ -54,13 +54,12 @@ struct LauncherCommitRoutingHistoryTests {
         viewModel.pinnedResults = { [.nowPlaying(LauncherCommitRoutingFixtures.track)] }
         viewModel.query = "zzz"
         viewModel.scheduleSearch()
-        // The debounced splice lands before `settle()` returns: clip + web +
-        // pinned now-playing.
         await viewModel.settle()
 
-        #expect(viewModel.results.last == .nowPlaying(LauncherCommitRoutingFixtures.track))
-        guard case .webSearch = viewModel.results[viewModel.results.count - 2] else {
-            Issue.record("expected the web row directly before the pinned row, got \(viewModel.results)")
+        #expect(viewModel.results.first == .clip(clip))
+        #expect(!viewModel.results.contains(.nowPlaying(LauncherCommitRoutingFixtures.track)))
+        guard case .webSearch = viewModel.results.last else {
+            Issue.record("expected the web row last, got \(viewModel.results)")
             return
         }
     }
@@ -126,9 +125,9 @@ struct LauncherCommitRoutingHistoryTests {
         #expect(calls.map(\.1) == [.paste, .copy, .paste])
     }
 
-    /// The Ask AI row pins after the web row (and below the debounced secondary
-    /// rows), above the pinned now-playing footer.
-    @Test func askAIPinsAfterWebRowAndBeforeNowPlaying() async {
+    /// The Ask AI row pins after the web row, below the debounced secondary
+    /// rows; the pinned now-playing row stays on the empty home view.
+    @Test func askAIPinsAfterWebRow() async {
         let clip = Fixtures.item(preview: "deploy checklist")
         let viewModel = LauncherViewModel(
             instantProviders: [],
@@ -138,18 +137,16 @@ struct LauncherCommitRoutingHistoryTests {
         viewModel.pinnedResults = { [.nowPlaying(LauncherCommitRoutingFixtures.track)] }
         viewModel.query = "make this shorter"
         viewModel.scheduleSearch()
-        // The debounced splice lands before `settle()` returns: clip + web +
-        // askAI + pinned now-playing.
         await viewModel.settle()
 
-        // clip (secondary), then web, then askAI, then the pinned footer last.
+        // clip (secondary), then web, then askAI last.
+        #expect(viewModel.results.count == 3)
         #expect(viewModel.results[0] == .clip(clip))
         guard case .webSearch = viewModel.results[1] else {
             Issue.record("expected web row after the clip, got \(viewModel.results)")
             return
         }
         #expect(viewModel.results[2] == .askAI(prompt: "make this shorter"))
-        #expect(viewModel.results.last == .nowPlaying(LauncherCommitRoutingFixtures.track))
     }
 
     // MARK: - Search history

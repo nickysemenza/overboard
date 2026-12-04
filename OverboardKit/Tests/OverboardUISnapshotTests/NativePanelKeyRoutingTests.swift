@@ -45,6 +45,31 @@ struct NativePanelKeyRoutingTests {
         ))
     }
 
+    /// The launcher opts into Tab/⇧Tab scope cycling from its search field and
+    /// results; composition, editors, dialogs, controls and chords keep Tab.
+    @Test func tabCyclesOnlyWhereTheHostAllowsIt() {
+        let tab = KeyCode.tab.rawValue
+        for focus: PanelKeyFocus in [.results, .search(hasText: false), .search(hasText: true)] {
+            #expect(NativePanelKeyRouting.shouldDefer(keyCode: tab, modifiers: [], focus: focus))
+            for modifiers: NSEvent.ModifierFlags in [[], .shift] {
+                #expect(!NativePanelKeyRouting.shouldDefer(
+                    keyCode: tab, modifiers: modifiers, focus: focus, allowsTabCycling: true
+                ))
+            }
+            #expect(NativePanelKeyRouting.shouldDefer(
+                keyCode: tab, modifiers: .control, focus: focus, allowsTabCycling: true
+            ))
+        }
+        for focus: PanelKeyFocus in [.editor, .markedText, .dialog, .control, .palette] {
+            #expect(NativePanelKeyRouting.shouldDefer(
+                keyCode: tab,
+                modifiers: [],
+                focus: focus,
+                allowsTabCycling: true
+            ))
+        }
+    }
+
     @Test func appKitMarkedTextIsDetectedBeforeFieldEditor() {
         _ = NSApplication.shared
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 80),

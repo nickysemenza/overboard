@@ -5,7 +5,8 @@ import OverboardMac
 
 /// The keystroke-to-results pipeline: the instant pass (apps/calculator/web,
 /// every keystroke) and the debounced secondary pass (indexed files FTS,
-/// clipboard FTS, snippet scans), plus search history.
+/// clipboard FTS, snippet scans). Search history lives in
+/// `LauncherViewModel+History.swift`.
 public extension LauncherViewModel {
     /// Preps state for a summon. When `clearQuery` is false the previous `query`
     /// is kept so a quickly-reopened launcher resumes where it left off;
@@ -25,6 +26,8 @@ public extension LauncherViewModel {
         }
         self.selectedIndex = 0
         self.showGeneration += 1
+        // Started now so the flush overlaps the instant pass and the debounce.
+        self.initialRefreshTask = self.beforeInitialRefresh.map { hook in Task { await hook() } }
         self.scheduleSearch()
     }
 
@@ -44,6 +47,8 @@ public extension LauncherViewModel {
             self.userSelected = false
             self.selectedIndex = 0
             self.isPaletteOpen = false
+            // A Return queued for the previous query must not land on this one.
+            self.pendingCommit = nil
         }
         self.statusMessage = nil
         self.isSearching = true
@@ -151,6 +156,8 @@ public extension LauncherViewModel {
     internal func runSecondaryPass() async {
         let generation = self.searchGeneration
         guard self.isCurrentSearch(generation) else { return }
+        await self.initialRefreshTask?.value
+        guard self.isCurrentSearch(generation) else { return }
         let context = self.activeSearchContext
         let state = self.searchSignposter.beginInterval("secondary pass")
         defer { self.searchSignposter.endInterval("secondary pass", state) }
@@ -170,35 +177,35 @@ public extension LauncherViewModel {
             self.finishSearch(generation)
             return
         }
-        var buckets = [[LauncherResult]](repeating: [], count: providers.count)
-        await withTaskGroup(of: (Int, [LauncherResult]).self) { group in
+        // Published once, after every provider answers: splicing each bucket
+        // in as it landed re-sorted the list, and re-picked row 0, once per
+        // provider. Cancelling this task cancels the providers with it.
+        let rows = await withTaskGroup(of: (Int, [LauncherResult]).self) { group in
             for (index, provider) in providers.enumerated() {
                 group.addTask { await (index, provider.results(for: query, context: context)) }
             }
+            var buckets = [[LauncherResult]](repeating: [], count: providers.count)
             for await (index, rows) in group {
-                guard self.isCurrentSearch(generation) else {
-                    group.cancelAll()
-                    return
-                }
-                buckets[index] = rows.filter(scope.includes)
-                self.setResults(instant + buckets.flatMap(\.self), preserveSelection: true)
+                buckets[index] = rows
             }
+            return buckets.flatMap(\.self)
         }
         guard self.isCurrentSearch(generation) else { return }
+        self.setResults(instant + rows.filter(scope.includes), preserveSelection: true)
         await self.refreshMatchExcerpts(for: self.results, query: query)
         self.finishSearch(generation)
     }
 
     private func runClipboardPass(query: String, store: ClipStore, generation: Int) async {
         do {
-            let items = try await store.browseHistory(
+            // The drawer's query: pins-first recents when unfiltered, otherwise
+            // FTS topped up with semantic matches.
+            let items = try await store.queryHistory(
                 query,
                 filter: self.clipboardFilter,
                 limit: self.clipboardLimit + 1
             )
-            let stats = try await store.libraryStats(topSources: 100)
             guard self.isCurrentSearch(generation) else { return }
-            self.sources = stats.bySource.map(\.app).sorted()
             self.hasMoreClipboard = items.count > self.clipboardLimit
             let clips = Array(items.prefix(self.clipboardLimit))
             self.setResults(clips.map(LauncherResult.clip), preserveSelection: true)
@@ -209,6 +216,18 @@ public extension LauncherViewModel {
             self.setResults([])
         }
         self.finishSearch(generation)
+    }
+
+    /// The clipboard filter's source-app list. Loaded when observation starts
+    /// and on each store change (`startObserving`), not with every keystroke's
+    /// query: it only changes when history does.
+    internal func refreshSources() {
+        guard let store = self.clipboardStore else { return }
+        self.sourcesTask?.cancel()
+        self.sourcesTask = Task { [weak self] in
+            guard let sources = try? await store.distinctSources(limit: 100), !Task.isCancelled else { return }
+            self?.sources = sources
+        }
     }
 
     /// Batches the FTS excerpts for every `.clip` row currently on screen into
@@ -256,6 +275,7 @@ public extension LauncherViewModel {
         for waiter in waiters {
             waiter.resume()
         }
+        self.runPendingCommit()
     }
 
     /// Returns once the search pipeline is idle: the current `searchTask` has
@@ -278,55 +298,6 @@ public extension LauncherViewModel {
         }
     }
 
-    // MARK: - Search history
-
-    /// Save the current query as the most-recent history entry. Called on every
-    /// dismissal (commit / click-outside) and by the first, query-clearing
-    /// stage of Esc; no-ops on empty queries and de-dupes, so a double call
-    /// (Esc, then `hide`) is harmless.
-    func recordCurrentQuery() {
-        let trimmed = self.query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        var updated = BoundedRecents(mostRecentFirst: self.history.reversed(), limit: Self.maxHistory)
-        updated.record(trimmed)
-        self.history = Array(updated.mostRecentFirst.reversed())
-        Defaults[.launcherSearchHistory] = self.history
-    }
-
-    /// Removes the selected recent-search row from history (⌘⌫ on the empty
-    /// field). Returns true only when a recent was actually deleted, so the
-    /// caller can swallow the keystroke; any other row kind is left untouched.
-    @discardableResult
-    func deleteSelectedRecent() -> Bool {
-        guard self.results.indices.contains(self.selectedIndex),
-              case let .recentSearch(query) = self.results[self.selectedIndex]
-        else { return false }
-        var updated = BoundedRecents(mostRecentFirst: self.history.reversed(), limit: Self.maxHistory)
-        updated.remove(query)
-        self.history = Array(updated.mostRecentFirst.reversed())
-        Defaults[.launcherSearchHistory] = self.history
-        // Re-render the (still empty-field) recents list; setResults reclamps the
-        // selection so it lands on the next row down.
-        let oldIndex = self.selectedIndex
-        self.setResults(
-            self.results.filter {
-                if case .app = $0 {
-                    true
-                } else {
-                    false
-                }
-            }
-                + self.history.reversed().prefix(self.maxRecentRows).map { .recentSearch(query: $0) }
-        )
-        self.selectedIndex = min(oldIndex, max(self.results.count - 1, 0))
-        return true
-    }
-
-    internal static func normalizedHistory(_ persisted: [String]) -> [String] {
-        Array(BoundedRecents(mostRecentFirst: persisted.reversed(), limit: LauncherViewModel.maxHistory).mostRecentFirst
-            .reversed())
-    }
-
     private func sortByFrecency(_ rows: [LauncherResult]) -> [LauncherResult] {
         LauncherFrecency.sorted(
             rows,
@@ -335,22 +306,22 @@ public extension LauncherViewModel {
         )
     }
 
-    /// The non-empty-query, non-clipboard branch of `setResults`'s `combined`
-    /// switch, split out only so it can compute `candidates` once instead of
-    /// duplicating the pinned-results concat across an `if`-expression branch.
+    /// The non-empty-query, non-clipboard branch of `setResults`. Ranks with
+    /// the context `scheduleSearch` built for this query rather than
+    /// re-reading the usage defaults on every publication.
     private func rankedResults(_ candidates: [LauncherResult]) -> [LauncherResult] {
-        self.searchContext(for: self.query).sorted(
+        self.activeSearchContext.sorted(
             candidates, query: self.query, aliases: AppMatcher.parseAliases(Defaults[.launcherAppAliases])
         )
     }
 
     internal func setResults(_ newResults: [LauncherResult], preserveSelection: Bool = false) {
         // Only a manual selection is re-anchored by id. An automatic
-        // selection deliberately snaps back to row 0 when a later provider
-        // bucket re-sorts the list: the product rule is "the best match is
-        // first and selected", so a file that outranks the instant web row
-        // must be what ↩ opens. The 120 ms secondary-pass debounce is what
-        // keeps that re-sort from racing a keypress.
+        // selection deliberately snaps back to row 0 when the secondary pass
+        // re-sorts the list: the product rule is "the best match is first and
+        // selected", so a file that outranks the instant web row must be what
+        // ↩ opens. A ↩ pressed on that web row before the pass lands waits in
+        // `pendingCommit` rather than racing it.
         let anchor = preserveSelection && self.userSelected ? self.selectedResult?.id : nil
         // Exact-query picks (recorded on successful selection, see
         // `recordSuccessfulSelection`) pin a row; everything else is ordered
@@ -363,7 +334,7 @@ public extension LauncherViewModel {
         } else if self.query.isEmpty {
             newResults + (self.scope == .all ? self.pinnedResults() : [])
         } else {
-            self.rankedResults(newResults + (self.scope == .all ? self.pinnedResults() : []))
+            self.rankedResults(newResults)
         }
         var seen = Set<String>()
         self.results = combined.filter { seen.insert($0.id).inserted }

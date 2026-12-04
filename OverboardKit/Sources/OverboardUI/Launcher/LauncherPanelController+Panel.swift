@@ -13,6 +13,18 @@ extension LauncherPanelController {
         static let clipboardFilterHeight: CGFloat = 36
     }
 
+    /// Builds the panel and lays it out offscreen so the first summon reuses
+    /// a warm hosting view instead of building one behind the hotkey. Call it
+    /// after wiring the `on…` callbacks: the panel's view captures them when
+    /// it is built.
+    public func prewarm() {
+        guard self.panel == nil else { return }
+        let panel = self.makePanel()
+        self.panel = panel
+        panel.setFrame(self.frame(on: self.screenWithMouse()), display: false)
+        panel.contentView?.layoutSubtreeIfNeeded()
+    }
+
     func makePanel() -> OverlayPanel {
         let panel = OverlayPanel(
             contentRect: NSRect(x: 0, y: 0, width: Metrics.panelWidth, height: Metrics.panelHeight)

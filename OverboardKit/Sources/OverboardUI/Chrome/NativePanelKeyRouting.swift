@@ -29,17 +29,24 @@ enum NativePanelKeyRouting {
         return .results
     }
 
-    static func shouldDefer(keyCode: UInt16, modifiers: NSEvent.ModifierFlags, focus: PanelKeyFocus) -> Bool {
+    /// Whether the panel's key monitor leaves this key to AppKit: text
+    /// editing, IME composition, sheets and focused controls always win. Tab
+    /// moves focus natively unless the host passes `allowsTabCycling` (the
+    /// launcher's scope bar), and then only plain Tab and ⇧Tab from the search
+    /// field or the results.
+    static func shouldDefer(
+        keyCode: UInt16, modifiers: NSEvent.ModifierFlags, focus: PanelKeyFocus, allowsTabCycling: Bool = false
+    ) -> Bool {
         switch focus {
         case .editor, .dialog, .markedText, .control: return true
         case .search(hasText: true) where keyCode == KeyCode.leftArrow.rawValue
             || keyCode == KeyCode.rightArrow.rawValue: return true
         default: break
         }
+        let isChord = !Self.modifiers(modifiers).subtracting(.shift).isEmpty
         switch KeyCode(rawValue: keyCode) {
-        case .tab: return true
-        case .leftArrow, .rightArrow, .upArrow, .downArrow:
-            return !Self.modifiers(modifiers).subtracting(.shift).isEmpty
+        case .tab: return !allowsTabCycling || isChord || focus == .palette
+        case .leftArrow, .rightArrow, .upArrow, .downArrow: return isChord
         default: return false
         }
     }

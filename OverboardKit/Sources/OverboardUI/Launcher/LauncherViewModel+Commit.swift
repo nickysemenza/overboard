@@ -50,25 +50,84 @@ extension LauncherViewModel {
         LauncherActionContext(isAppRunning: self.isSelectedAppRunning)
     }
 
-    /// Keyboard commit (↩/⌘↩/⌥↩). A thin wrapper that maps the modifier to the
-    /// positional action for the selected row and routes it through `perform`,
-    /// so the footer, palette, and keyboard all share one execution path.
-    public func commit(modifier: CommitModifier = .none) {
+    // MARK: - Return chords
+
+    /// What one Return chord does to the selected row.
+    enum CommitTarget: Equatable {
+        case action(LauncherAction)
+        case addToStack(ClipItem)
+    }
+
+    /// A Return chord waiting for the search it was pressed during.
+    struct PendingCommit {
+        let modifier: CommitModifier
+        let onAddClipToStack: ((ClipItem) -> Void)?
+    }
+
+    /// The Return chord map, the one place the keyboard, the footer, a
+    /// double-click and the debug hooks resolve a chord to an action. ↩, ⌘↩
+    /// and ⌥↩ are positional, matching `LauncherActions.hint(at:)`: rows with
+    /// fewer actions fall back to ↩ (web search, settings panes, commands;
+    /// ⌥↩ on a snippet or calculation pastes). ⇧↩ pastes as plain text where
+    /// the row can, and ⌘⇧↩ adds a clip to the paste stack.
+    func commitTarget(for modifier: CommitModifier) -> CommitTarget? {
         let actions = self.selectedActions
-        guard !actions.isEmpty else { return }
-        // Modifiers on rows with fewer actions fall back to ↩ — single-action
-        // rows (web search, settings panes, commands) must not index past the
-        // list, and snippet/calc ⌥↩ keeps its old alias-of-↩ behavior.
-        let index: Int = switch modifier {
-        case .none: 0
-        case .command: actions.indices.contains(1) ? 1 : 0
-        case .option: actions.indices.contains(2) ? 2 : 0
+        guard let primary = actions.first else { return nil }
+        let position: Int
+        switch modifier {
+        case .none: position = 0
+        case .command: position = 1
+        case .option: position = 2
+        case .shift:
+            return actions.contains(.pastePlain) ? .action(.pastePlain) : nil
+        case .commandShift:
+            guard case let .clip(item) = self.selectedResult else { return nil }
+            return .addToStack(item)
         }
-        self.perform(actions[index])
+        return .action(actions.indices.contains(position) ? actions[position] : primary)
+    }
+
+    /// Runs a Return chord on the selected row. A chord pressed before its
+    /// query settles waits in `pendingCommit` and runs from `finishSearch`:
+    /// while the list on screen still belongs to the previous query, or while
+    /// the selection is only the automatic web or Ask AI fallback that a file
+    /// or clip still on its way could outrank. Typing, moving the selection,
+    /// changing scope, the palette and hiding all cancel it.
+    public func commit(modifier: CommitModifier = .none, onAddClipToStack: ((ClipItem) -> Void)? = nil) {
+        self.pendingCommit = nil
+        if self.commitWaitsForSearch {
+            self.pendingCommit = PendingCommit(modifier: modifier, onAddClipToStack: onAddClipToStack)
+            return
+        }
+        switch self.commitTarget(for: modifier) {
+        case let .action(action): self.perform(action)
+        case let .addToStack(item): onAddClipToStack?(item)
+        case nil: break
+        }
+    }
+
+    /// Called by `finishSearch` once the current query has settled.
+    func runPendingCommit() {
+        guard let pending = self.pendingCommit else { return }
+        self.pendingCommit = nil
+        guard self.searchIsActive else { return }
+        self.commit(modifier: pending.modifier, onAddClipToStack: pending.onAddClipToStack)
+    }
+
+    private var commitWaitsForSearch: Bool {
+        guard self.searchIsActive, self.isSearching else { return false }
+        if self.resultsAreStale {
+            return true
+        }
+        guard !self.userSelected else { return false }
+        switch self.selectedResult {
+        case .webSearch, .askAI: return true
+        default: return false
+        }
     }
 
     /// Executes one action against the selected row. The single routing point
-    /// for the footer's primary action, the ⌘K palette, and `commit`.
+    /// for the ⌘K palette, row accessibility actions, and `commit`.
     public func perform(_ action: LauncherAction) {
         guard !self.resultsAreStale, self.results.indices.contains(self.selectedIndex) else { return }
         if action == .preview {
