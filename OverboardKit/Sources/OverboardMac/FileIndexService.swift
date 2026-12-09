@@ -243,11 +243,6 @@ public final class FileIndexService {
             self.index = try FileNameIndex(url: directory.appendingPathComponent("filenames.sqlite"))
         }
         guard let index = self.index else { return }
-        // Runs once per index, before any scan holds the connection; a few
-        // seconds on a bloated pre-existing file (still under the
-        // "Preparing file search…" status `rebuild()` set), a no-op ever after.
-        _ = try await index.compactIfNeeded()
-        try Task.checkCancellation()
         if clear {
             try await index.reset()
         }
@@ -270,6 +265,10 @@ public final class FileIndexService {
             try await self.scanRoot(root, exclusions: exclusions, configHash: configHash, index: index)
             guard !Task.isCancelled else { return }
         }
+        // Compact after any version-bumped rescan so newly deleted rows (such
+        // as newly recognized opaque packages) are reclaimed in the same pass.
+        _ = try await index.compactIfNeeded()
+        try Task.checkCancellation()
         self.isIndexing = false
         self.status = Self.statusMessage(fileCount: self.fileCount, hasIssues: !self.issues.isEmpty)
         self.startLastOpenedSync(index: index)

@@ -13,8 +13,10 @@ extension FileNameIndex {
             // in SQLite's page cache for the life of the connection; on disk
             // they spill to a temp file the OS reclaims.
             try db.execute(sql: "PRAGMA temp_store = FILE")
-            // 2 MB per connection instead of SQLite's 8 MB default.
+            // 2 MB per connection instead of SQLite's 8 MB default, plus a
+            // small cap on the temp pager that holds `file_scan_seen`.
             try db.execute(sql: "PRAGMA cache_size = -2000")
+            try db.execute(sql: "PRAGMA temp.cache_size = -500")
         }
         if let url {
             return try DatabasePool(path: url.path, configuration: configuration)

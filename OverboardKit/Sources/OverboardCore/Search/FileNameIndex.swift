@@ -139,12 +139,16 @@ public actor FileNameIndex {
         try await self.shrinkMemory()
     }
 
-    /// Hands the writer's idle page-cache memory back to the OS after bulk
-    /// work. Runs outside the write's transaction, once its pages are clean.
+    /// Hands idle page-cache and statement-cache memory back to the OS after
+    /// bulk work, and closes idle WAL reader connections. Runs outside the
+    /// write's transaction, once its pages are clean.
     private func shrinkMemory() async throws {
         try await self.database.writeWithoutTransaction { db in
+            _ = try? db.execute(sql: "PRAGMA wal_checkpoint(TRUNCATE)")
             try db.execute(sql: "PRAGMA shrink_memory")
+            db.releaseMemory()
         }
+        (self.database as? DatabasePool)?.releaseMemoryEventually()
     }
 
     /// Replaces every file's last-opened date with Spotlight's latest answer.
@@ -174,6 +178,7 @@ public actor FileNameIndex {
                 try db.execute(sql: "UPDATE file_entry SET lastOpenedAt = ? WHERE path = ?", arguments: [date, path])
             }
         }
+        try await self.shrinkMemory()
     }
 
     /// Drops all entries and the scan history that vouched for them.
@@ -240,7 +245,10 @@ extension FileNameIndex {
         // VACUUM can't run inside a transaction, hence `writeWithoutTransaction`.
         let compacted = try await self.database.writeWithoutTransaction { db in
             let version = try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
-            guard version < Self.maintenanceVersion else { return false }
+            let pageCount = try Int.fetchOne(db, sql: "PRAGMA page_count") ?? 0
+            let freelistCount = try Int.fetchOne(db, sql: "PRAGMA freelist_count") ?? 0
+            let bloated = pageCount >= 1000 && freelistCount * 10 >= pageCount
+            guard version < Self.maintenanceVersion || bloated else { return false }
             try db.inTransaction {
                 try db.execute(sql: "INSERT INTO file_fts(file_fts) VALUES('delete-all')")
                 try db.execute(sql: """
