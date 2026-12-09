@@ -113,28 +113,35 @@ extension FileIndexService {
     /// that set is bounded by the root's top-level folders. Other roots are
     /// never promoted.
     private func compactChanges(around path: String, root: URL) {
-        let parent = (path as NSString).deletingLastPathComponent
         let owned = self.dirtyPaths.filter { self.dirtyOwners[$0] == root.path }
-        let siblings = owned.filter {
-            self.dirtyScopes[$0] == .entry && ($0 as NSString).deletingLastPathComponent == parent
-        }
-        if siblings.count > 1, self.pathPolicy.owner(of: URL(fileURLWithPath: parent, isDirectory: true)) == root {
-            self.coalesce(parent, scope: .children, owner: root.path)
-            return
-        }
-        var nearest = root.path
-        for existing in owned where existing != path {
-            var ancestor = parent
-            while ancestor != root.path, existing != ancestor, !existing.hasPrefix(ancestor + "/") {
-                ancestor = (ancestor as NSString).deletingLastPathComponent
+        if path != root.path {
+            let parent = (path as NSString).deletingLastPathComponent
+            let siblings = owned.filter {
+                self.dirtyScopes[$0] == .entry && ($0 as NSString).deletingLastPathComponent == parent
             }
-            if ancestor.count > nearest.count {
-                nearest = ancestor
+            if siblings.count > 1, self.pathPolicy.owner(of: URL(fileURLWithPath: parent, isDirectory: true)) == root {
+                self.coalesce(parent, scope: .children, owner: root.path)
+                return
             }
-        }
-        if nearest != root.path {
-            self.coalesce(nearest, scope: .subtree, owner: root.path)
-            return
+            var nearest = root.path
+            for existing in owned where existing != path {
+                var ancestor = parent
+                while ancestor != root.path, existing != ancestor, !existing.hasPrefix(ancestor + "/") {
+                    let next = (ancestor as NSString).deletingLastPathComponent
+                    guard next != ancestor, next.count >= root.path.count else {
+                        ancestor = root.path
+                        break
+                    }
+                    ancestor = next
+                }
+                if ancestor.count > nearest.count {
+                    nearest = ancestor
+                }
+            }
+            if nearest != root.path {
+                self.coalesce(nearest, scope: .subtree, owner: root.path)
+                return
+            }
         }
         if let cluster = Self.densestCluster(in: owned, below: root.path) {
             self.coalesce(cluster, scope: .subtree, owner: root.path)

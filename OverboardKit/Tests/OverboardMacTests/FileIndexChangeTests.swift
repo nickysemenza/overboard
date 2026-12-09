@@ -134,4 +134,18 @@ struct FileIndexChangeTests {
         }
         #expect(service.dirtyScopes[root.path] == .children)
     }
+
+    /// A single-component root (`/Applications`, `/fixture`) whose own path
+    /// arrives while the queue is already full used to walk `parent = "/"`
+    /// forever looking for `root.path`.
+    @Test func overflowOnSingleComponentRootPathItselfTerminatesCleanly() throws {
+        let root = URL(fileURLWithPath: "/fixture", isDirectory: true)
+        let service = try self.service(roots: [root])
+        for offset in 0 ..< 512 {
+            service.enqueueChange("/fixture/busy/dir-\(offset)/file.txt")
+        }
+        service.enqueueChange(root.path, scope: .entry)
+        #expect(service.dirtyScopes[root.path] != .subtree)
+        #expect(service.dirtyScopes["/fixture/busy"] == .subtree)
+    }
 }

@@ -153,6 +153,23 @@ struct FileNameIndexNoiseTests {
         try await self.expectIndexMatchesCleanRows(index)
     }
 
+    @Test func resettingAnUncompactedVersionOneIndexClearsNoisePostingsCleanly() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let url = directory.appendingPathComponent("files.sqlite")
+        try await self.writeVersionOneIndex(at: url, rows: [self.entry("/fixture/cache/reporter.bin", noise: true)])
+
+        let index = try FileNameIndex(url: url)
+        try await index.reset()
+        try await index.upsert([self.entry("/fixture/own/report.pdf")])
+        #expect(try await self.trigramMatches("report", in: index) == ["/fixture/own/report.pdf"])
+        try await self.expectIndexMatchesCleanRows(index)
+        try await index.remove(under: "/fixture/own/report.pdf")
+        #expect(try await index.search("report").isEmpty)
+    }
+
     /// Recreates maintenance version 1's schema: triggers that indexed every
     /// row, and `file_root` over `(root, generation)`.
     private func writeVersionOneIndex(at url: URL, rows: [IndexedFile]) async throws {

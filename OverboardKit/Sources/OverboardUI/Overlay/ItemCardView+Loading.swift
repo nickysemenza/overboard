@@ -100,7 +100,7 @@ extension ItemCardView {
               let highlighted = await CodeHighlighter.highlight(String(text.prefix(500)), dark: dark)
         else { return }
         CardMediaCache.shared.setHighlight(highlighted, for: self.item.id, dark: dark)
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, (self.colorScheme == .dark) == dark else { return }
         self.loadedMiniCode = highlighted
     }
 

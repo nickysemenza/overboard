@@ -186,6 +186,9 @@ public actor FileNameIndex {
         try Task.checkCancellation()
         try await self.database.write { db in
             try db.execute(sql: "DELETE FROM file_entry")
+            // Wipe any postings left behind by an uncompacted older schema
+            // whose noise rows were indexed before the `isNoise = 0` trigger guard.
+            try db.execute(sql: "INSERT INTO file_fts(file_fts) VALUES('delete-all')")
             try db.execute(sql: "DELETE FROM scan_state")
         }
         try await self.shrinkMemory()

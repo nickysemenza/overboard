@@ -243,6 +243,11 @@ public final class FileIndexService {
             self.index = try FileNameIndex(url: directory.appendingPathComponent("filenames.sqlite"))
         }
         guard let index = self.index else { return }
+        // Runs before any scan or mutation touches `file_entry` so an older
+        // index whose `file_fts` still holds noise postings is rebuilt cleanly
+        // before the new `isNoise = 0` delete/update triggers run.
+        _ = try await index.compactIfNeeded()
+        try Task.checkCancellation()
         if clear {
             try await index.reset()
         }
@@ -258,6 +263,13 @@ public final class FileIndexService {
         )
         try Task.checkCancellation()
         self.watch(roots, since: resumed.values.min())
+        // Home is watched through its visible child folders plus a vnode
+        // watcher that only sees changes after launch, so a resumed home root
+        // needs a shallow children reconcile to catch top-level files and
+        // folders added, removed, or renamed while Overboard wasn't running.
+        if resumed[self.watchedHome] != nil {
+            self.enqueueChange(self.watchedHome, scope: .children)
+        }
         let initialCount = try await index.count()
         try Task.checkCancellation()
         self.fileCount = initialCount
@@ -265,8 +277,8 @@ public final class FileIndexService {
             try await self.scanRoot(root, exclusions: exclusions, configHash: configHash, index: index)
             guard !Task.isCancelled else { return }
         }
-        // Compact after any version-bumped rescan so newly deleted rows (such
-        // as newly recognized opaque packages) are reclaimed in the same pass.
+        // Reclaim freelist bloat if a version-bumped rescan just deleted a
+        // large number of entries (such as newly recognized opaque packages).
         _ = try await index.compactIfNeeded()
         try Task.checkCancellation()
         self.isIndexing = false
