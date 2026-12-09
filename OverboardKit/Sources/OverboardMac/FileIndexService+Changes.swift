@@ -25,6 +25,8 @@ extension FileIndexService {
         self.dirtyScopes.removeAll()
         self.dirtyOrder.removeAll()
         self.dirtyOwners.removeAll()
+        // The recovery a drop asked for was queued work; it went with it.
+        self.pendingLossSince = nil
     }
 
     func enqueueChange(_ rawPath: String, subtree: Bool = false) {
@@ -96,21 +98,32 @@ extension FileIndexService {
         self.nextDirtyOrder += 1
     }
 
-    /// Prefer a shallow sibling reconcile. Only truly scattered overflow
-    /// requires a recursive common ancestor, and never promotes other roots.
+    /// Brings an overflowing queue back under its cap without ever turning
+    /// into a recursive rescan of the root itself (for home, hundreds of
+    /// thousands of entries) just because unrelated folders were both busy.
+    /// In order of preference:
+    /// 1. a shallow reconcile of the new path's parent, when siblings share it;
+    /// 2. a recursive reconcile of the deepest folder below the root that the
+    ///    new path shares with another queued change;
+    /// 3. failing that, the busiest cluster elsewhere under the root;
+    /// 4. a shallow reconcile of the root, when the root's own entries crowd
+    ///    the queue.
+    /// Changes scattered one per top-level folder can't be merged below the
+    /// root, so they stay queued individually: the cap is a soft one, and
+    /// that set is bounded by the root's top-level folders. Other roots are
+    /// never promoted.
     private func compactChanges(around path: String, root: URL) {
         let parent = (path as NSString).deletingLastPathComponent
-        let siblings = self.dirtyPaths.filter {
+        let owned = self.dirtyPaths.filter { self.dirtyOwners[$0] == root.path }
+        let siblings = owned.filter {
             self.dirtyScopes[$0] == .entry && ($0 as NSString).deletingLastPathComponent == parent
-                && self.dirtyOwners[$0] == root.path
         }
         if siblings.count > 1, self.pathPolicy.owner(of: URL(fileURLWithPath: parent, isDirectory: true)) == root {
             self.coalesce(parent, scope: .children, owner: root.path)
             return
         }
         var nearest = root.path
-        for existing in self.dirtyPaths where existing != path {
-            guard self.dirtyOwners[existing] == root.path else { continue }
+        for existing in owned where existing != path {
             var ancestor = parent
             while ancestor != root.path, existing != ancestor, !existing.hasPrefix(ancestor + "/") {
                 ancestor = (ancestor as NSString).deletingLastPathComponent
@@ -119,7 +132,54 @@ extension FileIndexService {
                 nearest = ancestor
             }
         }
-        self.coalesce(nearest, scope: .subtree, owner: root.path)
+        if nearest != root.path {
+            self.coalesce(nearest, scope: .subtree, owner: root.path)
+            return
+        }
+        if let cluster = Self.densestCluster(in: owned, below: root.path) {
+            self.coalesce(cluster, scope: .subtree, owner: root.path)
+            return
+        }
+        let direct = owned.filter {
+            self.dirtyScopes[$0] == .entry && ($0 as NSString).deletingLastPathComponent == root.path
+        }
+        if direct.count > 1 {
+            self.coalesce(root.path, scope: .children, owner: root.path)
+        }
+    }
+
+    /// The folder strictly below `root` to collapse queued changes onto: the
+    /// deepest one still holding at least half as many as the busiest, so the
+    /// merge frees a real share of the queue without rescanning more than the
+    /// burst touched. `nil` when no folder below the root holds two.
+    private static func densestCluster(in paths: Set<String>, below root: String) -> String? {
+        let prefix = root + "/"
+        var counts: [String: Int] = [:]
+        for path in paths {
+            var ancestor = path
+            while ancestor.hasPrefix(prefix) {
+                counts[ancestor, default: 0] += 1
+                ancestor = (ancestor as NSString).deletingLastPathComponent
+            }
+        }
+        guard let busiest = counts.values.max(), busiest > 1 else { return nil }
+        let threshold = max(2, busiest / 2)
+        return counts.filter { $0.value >= threshold }.keys.max {
+            ($0.count, $1) < ($1.count, $0)
+        }
+    }
+
+    /// Re-queues, recursively, the roots a stream that dropped events covers.
+    /// Roots fed by other streams lost nothing. An empty list (a stream that
+    /// didn't say) falls back to every root.
+    func enqueueRoots(_ paths: [String]) {
+        guard !paths.isEmpty else {
+            self.enqueueAllRoots()
+            return
+        }
+        for root in self.activeRoots where paths.contains(root.path) {
+            self.enqueueChange(root.path, scope: .subtree)
+        }
     }
 
     /// Re-queues every root recursively: after dropped events the only safe

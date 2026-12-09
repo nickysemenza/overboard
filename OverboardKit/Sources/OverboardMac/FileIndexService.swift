@@ -59,6 +59,25 @@ public final class FileIndexService {
     var refreshTask: Task<Void, Never>?
     var lastOpenedTask: Task<Void, Never>?
     var eventStreams: [FSEventStreamRef] = []
+    /// The stream over home's visible top-level folders (one of
+    /// `eventStreams`), and the folders it was started with. Home itself is
+    /// never an FSEvents path: watching it would report `~/Library` and every
+    /// dot-directory, far more than the eight exclusion slots can hold back.
+    var homeStream: FSEventStreamRef?
+    var homeStreamDirectories: [String] = []
+    /// The event ID the home stream was started from, for bridging a restart
+    /// before the stream has delivered anything.
+    var homeStreamStartID = FSEventStreamEventId(kFSEventStreamEventIdSinceNow)
+    /// Home's folders changed while a history replay was still pending; the
+    /// restart waits for the replay so its `HistoryDone` stays counted.
+    var homeStreamNeedsRestart = false
+    /// A vnode watch on home itself: its own entries (top-level files, and
+    /// folders appearing or disappearing) are what the home stream can't see.
+    var homeSource: DispatchSourceFileSystemObject?
+    /// The directory watched as home. Tests point it at a temporary folder.
+    var homeOverride: String?
+    /// The delay the pending `refreshTask` was scheduled with.
+    var scheduledRefreshDelay: Duration?
     /// FSEvents callbacks run here, off the main thread, and are filtered
     /// before anything reaches the main actor.
     let eventQueue = DispatchQueue(label: "com.nickysemenza.overboard.file-index-events")
@@ -72,7 +91,8 @@ public final class FileIndexService {
     var pendingHistoryStreams = 0
     var isProgressBlocked = false
     /// When the oldest drop still awaiting its recovery rescan arrived; see
-    /// `scheduleLossRecovery`.
+    /// `scheduleLossRecovery`. Recorded even while a pass is running, so the
+    /// pass hands off to the quiet-period wait instead of rescanning at once.
     var pendingLossSince: ContinuousClock.Instant?
     var verifiedEventID: UInt64 = 0
     var persistedEventID: UInt64 = 0
@@ -256,7 +276,7 @@ public final class FileIndexService {
         self.onChange()
         self.signalReconcile()
         if !self.dirtyPaths.isEmpty {
-            self.scheduleRefresh()
+            self.scheduleFollowUpRefresh(delay: .seconds(3))
         }
     }
 

@@ -107,28 +107,63 @@ struct FileIndexEventFilterTests {
         #expect(done.paths.isEmpty)
     }
 
-    @Test func libraryIsExcludedFromTheHomeStreamAndCloudRootsGetTheirOwn() {
+    @Test func homeIsWatchedThroughItsVisibleFoldersAndCloudRootsGetTheirOwn() {
         let cloud = "\(self.home)/Library/CloudStorage/Drive"
         let plans = FileIndexService.streamPlans(
             roots: [self.home, cloud, "/fixture/external"], home: self.home,
-            excluded: ["\(self.home)/Documents/Skipped", "/elsewhere/unrelated"]
+            homeChildren: ["\(self.home)/Documents", "\(self.home)/Desktop", "\(self.home)/Movies"],
+            excluded: ["\(self.home)/Documents/Skipped", "/elsewhere/unrelated", "\(self.home)/Movies"]
         )
         #expect(plans == [
-            .init(paths: [self.home, "/fixture/external"],
-                  exclusions: ["\(self.home)/Library", "\(self.home)/Documents/Skipped"]),
-            .init(paths: [cloud], exclusions: []),
+            .init(paths: ["\(self.home)/Documents", "\(self.home)/Desktop"],
+                  exclusions: ["\(self.home)/Documents/Skipped"], roots: [self.home], watchesHomeChildren: true),
+            .init(paths: ["/fixture/external"], exclusions: [], roots: ["/fixture/external"]),
+            .init(paths: [cloud], exclusions: [], roots: [cloud]),
+        ])
+        // Home itself, `~/Library` and the dot-directories never reach
+        // FSEvents, so no exclusion slot is spent holding them back.
+        let watched = plans.flatMap(\.paths)
+        #expect(!watched.contains(self.home))
+        #expect(!watched.contains { $0.hasPrefix(self.home + "/.") })
+        #expect(!plans.flatMap(\.exclusions).contains { $0.hasPrefix(self.home + "/Library") })
+    }
+
+    @Test func rootsInsideHomeFoldersRideAlongOnTheHomeStream() {
+        let plans = FileIndexService.streamPlans(
+            roots: [self.home, "\(self.home)/Documents", "\(self.home)/Documents/Project", "\(self.home)/.config"],
+            home: self.home, homeChildren: ["\(self.home)/Documents", "\(self.home)/Pictures"], excluded: []
+        )
+        #expect(plans == [
+            .init(paths: ["\(self.home)/Documents", "\(self.home)/Pictures"], exclusions: [],
+                  roots: [self.home, "\(self.home)/Documents", "\(self.home)/Documents/Project"],
+                  watchesHomeChildren: true),
+            .init(paths: ["\(self.home)/.config"], exclusions: [], roots: ["\(self.home)/.config"]),
         ])
     }
 
-    @Test func hiddenHomeDirectoriesAreExcludedAfterLibrary() {
-        let plans = FileIndexService.streamPlans(
-            roots: [self.home], home: self.home,
-            excluded: ["\(self.home)/Documents/Skipped"], hidden: ["\(self.home)/.t3", "\(self.home)/.cache"]
+    @Test func visibleHomeDirectoriesSkipEverythingTheScannerSkips() throws {
+        let fake = FileMetadataScanner.canonicalURL(
+            FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         )
-        let expected = [
-            "\(self.home)/Library", "\(self.home)/.t3", "\(self.home)/.cache", "\(self.home)/Documents/Skipped",
-        ]
-        #expect(plans == [.init(paths: [self.home], exclusions: expected)])
+        try FileManager.default.createDirectory(at: fake, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: fake) }
+        for name in ["Documents", "Music", "Library", ".cache", "Skipped", "node_modules", "Flagged"] {
+            try FileManager.default.createDirectory(
+                at: fake.appendingPathComponent(name, isDirectory: true), withIntermediateDirectories: true
+            )
+        }
+        var flagged = fake.appendingPathComponent("Flagged", isDirectory: true)
+        var values = URLResourceValues()
+        values.isHidden = true
+        try flagged.setResourceValues(values)
+        try FileManager.default.createSymbolicLink(
+            at: fake.appendingPathComponent("Linked"), withDestinationURL: fake.appendingPathComponent("Documents")
+        )
+        try Data().write(to: fake.appendingPathComponent("notes.txt"))
+        let policy = FileIndexPathPolicy(roots: [fake], exclusions: ["node_modules", fake.path + "/Skipped"])
+        #expect(FileIndexService.visibleHomeDirectories(in: fake.path, policy: policy) == [
+            fake.path + "/Documents", fake.path + "/Music",
+        ])
     }
 
     @Test func eventsInsidePackagesCollapseOntoThePackage() {
