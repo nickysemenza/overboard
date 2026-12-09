@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Pure matching/ranking for launcher app search. The app list itself comes
 /// from AppIndex (OverboardMac); this decides what a query matches and in
@@ -19,7 +20,50 @@ public enum AppMatcher {
     /// accents the same way for apps, files, clips, and emoji (EmojiMatcher
     /// reuses this — public for that).
     public static func fold(_ string: String) -> String {
-        string.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+        self.fold(string, locale: .current)
+    }
+
+    /// `fold(_:)` under an explicit locale. Pure ASCII skips Foundation (an
+    /// ICU round trip of several microseconds, paid for every indexed path):
+    /// it folds to its lowercase in every locale except the Turkic ones,
+    /// where "I" folds to dotless "ı", so text holding an "I" asks the locale.
+    static func fold(_ string: String, locale: Locale) -> String {
+        var hasUppercase = false, hasCapitalI = false
+        for byte in string.utf8 {
+            if byte >= 0x80 {
+                return string.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: locale)
+            }
+            if byte &- UInt8(ascii: "A") < 26 {
+                hasUppercase = true
+                hasCapitalI = hasCapitalI || byte == UInt8(ascii: "I")
+            }
+        }
+        guard hasUppercase else { return string }
+        if hasCapitalI, self.foldsCapitalIToDotless(locale) {
+            return string.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: locale)
+        }
+        return String(unsafeUninitializedCapacity: string.utf8.count) { buffer in
+            for (offset, byte) in string.utf8.enumerated() {
+                buffer[offset] = byte &- UInt8(ascii: "A") < 26 ? byte | 0x20 : byte
+            }
+            return string.utf8.count
+        }
+    }
+
+    /// The last locale asked about and its answer: `Locale.current` rarely
+    /// changes, and reading its identifier is far cheaper than folding.
+    private static let dotlessCache = OSAllocatedUnfairLock<(identifier: String, dotless: Bool)?>(
+        initialState: nil
+    )
+
+    private static func foldsCapitalIToDotless(_ locale: Locale) -> Bool {
+        let identifier = locale.identifier
+        if let cached = self.dotlessCache.withLock({ $0 }), cached.identifier == identifier {
+            return cached.dotless
+        }
+        let dotless = "I".folding(options: [.caseInsensitive, .diacriticInsensitive], locale: locale) != "i"
+        self.dotlessCache.withLock { $0 = (identifier, dotless) }
+        return dotless
     }
 
     /// How `query` matches an app `name`, ignoring user aliases.

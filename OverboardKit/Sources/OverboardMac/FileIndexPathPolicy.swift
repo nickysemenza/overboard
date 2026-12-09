@@ -70,6 +70,29 @@ nonisolated struct FileIndexPathPolicy: Sendable {
         return root
     }
 
+    /// `owner(ofPath: path)?.path == root` for an entry `name` listed in
+    /// `directory`, which `root` (one of `rootPaths`) is known to own. Every
+    /// ancestor already passed, so only the new name and whole-path matches
+    /// can change the answer; a scan asks this of every entry it lists.
+    func ownsChild(name: String, path: String, inDirectory directory: String, ownedBy root: String) -> Bool {
+        if name.utf8.first == Self.dot {
+            return false
+        }
+        if root == self.home, directory == root, name.utf8.elementsEqual("Library".utf8) {
+            return false
+        }
+        if !self.excludedNames.isEmpty, self.excludedNames.contains(name) {
+            return false
+        }
+        let bytes = path.utf8
+        if self.excludedPaths.contains(where: { Self.isWithin(bytes, directory: $0) }) {
+            return false
+        }
+        // A longer root inside this one owns its own subtree.
+        let rootLength = root.utf8.count
+        return !self.rootPaths.contains { $0.utf8.count > rootLength && Self.isWithin(bytes, directory: $0) }
+    }
+
     private static let slash = UInt8(ascii: "/")
     private static let dot = UInt8(ascii: ".")
 

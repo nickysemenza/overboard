@@ -244,7 +244,10 @@ public nonisolated enum FileMetadataScanner {
                 try await budget.yieldIfNeeded()
                 guard self.isIndexable(metadata) else { continue }
                 let path = self.join(directory, metadata.name)
-                guard context.policy.owner(ofPath: path)?.path == context.rootPath else { continue }
+                // `pending` only ever holds directories the root owns.
+                guard context.policy.ownsChild(
+                    name: metadata.name, path: path, inDirectory: directory, ownedBy: context.rootPath
+                ) else { continue }
                 if metadata.isDirectory, !self.isPackage(metadata, classifier: context.classifier) {
                     pending.append(path)
                 }
