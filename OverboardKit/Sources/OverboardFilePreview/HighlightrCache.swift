@@ -14,14 +14,28 @@ import Highlightr
 /// in a way an actor cannot. The queue guarantees only one highlight pass
 /// ever touches the cached instance at a time, whichever entry point it came
 /// through.
+///
+/// The engine holds ~50 MB of JavaScriptCore heap, and nothing needs it while
+/// no preview or code card is being drawn, so it is dropped after
+/// `idleTimeout` without a highlight and booted again on the next one.
 public final nonisolated class HighlightrCache: @unchecked Sendable {
     public static let shared = HighlightrCache()
 
     private let queue = DispatchQueue(label: "com.nickysemenza.overboard.highlightr")
+    private let idleTimeout: TimeInterval
     private var cached: Highlightr?
     private var cachedThemeIsDark: Bool?
+    private var pendingEviction: DispatchWorkItem?
 
-    private init() {}
+    /// `idleTimeout` is injectable so tests can watch an eviction happen.
+    init(idleTimeout: TimeInterval = 60) {
+        self.idleTimeout = idleTimeout
+    }
+
+    /// Whether the JS engine is currently booted. For tests.
+    var isLoaded: Bool {
+        self.queue.sync { self.cached != nil }
+    }
 
     /// Async entry point: runs the highlight on the shared serial queue (off
     /// the caller's actor) and resumes with the result. Use this wherever the
@@ -43,8 +57,23 @@ public final nonisolated class HighlightrCache: @unchecked Sendable {
 
     /// Always runs on `queue` — never call directly from outside it.
     private func perform(_ code: String, language: String?, dark: Bool) -> NSAttributedString? {
+        defer { self.scheduleEviction() }
         guard let highlightr = self.instance(dark: dark) else { return nil }
         return language.flatMap { highlightr.highlight(code, as: $0) } ?? highlightr.highlight(code)
+    }
+
+    /// Always runs on `queue`. Restarts the idle countdown; the eviction runs
+    /// on `queue` too, so it can never land mid-highlight.
+    private func scheduleEviction() {
+        self.pendingEviction?.cancel()
+        let eviction = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.cached = nil
+            self.cachedThemeIsDark = nil
+            self.pendingEviction = nil
+        }
+        self.pendingEviction = eviction
+        self.queue.asyncAfter(deadline: .now() + self.idleTimeout, execute: eviction)
     }
 
     /// Always runs on `queue` — never call directly from outside it.

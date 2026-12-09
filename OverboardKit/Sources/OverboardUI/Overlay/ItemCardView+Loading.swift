@@ -84,7 +84,10 @@ extension ItemCardView {
     }
 
     /// Highlights for the current appearance, so it also serves a light/dark
-    /// flip (see the `colorScheme` `onChange` in ItemCardView.swift).
+    /// flip (see the `colorScheme` `onChange` in ItemCardView.swift). An
+    /// offscreen card takes only an already-cached highlight; computing one
+    /// waits for `isPanelVisible`, so a prewarmed drawer never boots the
+    /// highlighter's JavaScript engine.
     func loadCodeHighlight() async {
         guard self.showsMiniCode else { return }
         let dark = self.colorScheme == .dark
@@ -92,7 +95,8 @@ extension ItemCardView {
             self.loadedMiniCode = cached
             return
         }
-        guard let text = try? await store.plainText(for: item.id),
+        guard self.isPanelVisible,
+              let text = try? await store.plainText(for: item.id),
               let highlighted = await CodeHighlighter.highlight(String(text.prefix(500)), dark: dark)
         else { return }
         CardMediaCache.shared.setHighlight(highlighted, for: self.item.id, dark: dark)

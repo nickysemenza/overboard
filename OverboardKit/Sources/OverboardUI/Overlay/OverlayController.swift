@@ -141,6 +141,7 @@ public final class OverlayController {
     /// both while the user waits. Call once at launch.
     public func prewarm() {
         guard self.panel == nil else { return }
+        self.viewModel.isPanelVisible = false
         let panel = self.makePanel()
         self.panel = panel
         panel.contentView?.layoutSubtreeIfNeeded()
@@ -214,6 +215,8 @@ public final class OverlayController {
 
         let panel = self.panel ?? self.makePanel()
         self.panel = panel
+        CardMediaCache.shared.cancelIdleTrim()
+        self.viewModel.isPanelVisible = true
 
         let screen = self.screenWithMouse()
         let visible = screen.visibleFrame
@@ -236,5 +239,10 @@ public final class OverlayController {
         self.removeMonitors()
         self.panel?.orderOut(nil)
         self.targetApp = nil
+        self.viewModel.isPanelVisible = false
+        // Only a drawer that exists has card media worth releasing.
+        if self.panel != nil {
+            CardMediaCache.shared.scheduleIdleTrim()
+        }
     }
 }

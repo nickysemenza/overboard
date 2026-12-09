@@ -16,7 +16,9 @@ extension FileIndexService {
     /// what counts as hidden, ...): saved progress then stops matching and every
     /// root is scanned in full once. Not tied to the app build, because a
     /// dogfood relaunch is exactly the case this exists to make cheap.
-    nonisolated static let scanStateVersion = 1
+    ///
+    /// - 2: data bundles such as Lightroom's `.lrdata` became opaque packages.
+    nonisolated static let scanStateVersion = 2
 
     /// FSEvents history is pruned by fseventsd without any signal to a stream
     /// that asks for an ID older than what remains, so progress older than this

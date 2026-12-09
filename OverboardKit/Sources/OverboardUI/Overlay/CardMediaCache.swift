@@ -15,6 +15,8 @@ final class CardMediaCache {
     private let thumbnails = NSCache<NSString, NSImage>()
     private let highlights = NSCache<NSString, NSAttributedString>()
     private let swatches = NSCache<NSString, NSColor>()
+    /// The pending trim, if any. `internal` so tests can await it.
+    private(set) var idleTrim: Task<Void, Never>?
 
     /// The strip lists at most 100 clips, so 120 entries hold a whole summon's
     /// worth with room to spare. Thumbnails are also capped by decoded size:
@@ -50,6 +52,30 @@ final class CardMediaCache {
 
     func setSwatch(_ color: NSColor, for itemID: String) {
         self.swatches.setObject(color, forKey: itemID as NSString)
+    }
+
+    /// Drops the bulky entries — decoded thumbnails and highlighted code —
+    /// while the drawer sits hidden. Swatches are a few bytes each and stay.
+    /// Cards still on screen keep the media they loaded themselves.
+    func trimForIdle() {
+        self.thumbnails.removeAllObjects()
+        self.highlights.removeAllObjects()
+    }
+
+    /// Trims after `delay` unless `cancelIdleTrim()` runs first: a quick
+    /// re-summon keeps every card's media, a drawer left alone gives it back.
+    func scheduleIdleTrim(after delay: Duration = .seconds(60)) {
+        self.idleTrim?.cancel()
+        self.idleTrim = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            self?.trimForIdle()
+        }
+    }
+
+    func cancelIdleTrim() {
+        self.idleTrim?.cancel()
+        self.idleTrim = nil
     }
 
     private static func highlightKey(_ itemID: String, dark: Bool) -> NSString {

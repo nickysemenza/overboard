@@ -29,6 +29,21 @@ final class AppIconCache {
     private let iconCache = NSCache<NSString, IconBox>()
     private let tintCache = NSCache<NSString, TintBox>()
 
+    /// A summon shows at most 100 cards, from far fewer source apps; 128
+    /// keeps a busy session's apps without letting icons for every app ever
+    /// seen pile up until memory pressure finally hits.
+    static let countLimit = 128
+
+    /// The limits actually applied to the two caches. For tests.
+    var countLimits: (icons: Int, tints: Int) {
+        (self.iconCache.countLimit, self.tintCache.countLimit)
+    }
+
+    private init() {
+        self.iconCache.countLimit = Self.countLimit
+        self.tintCache.countLimit = Self.countLimit
+    }
+
     func icon(forBundleID bundleID: String?) -> NSImage? {
         guard let bundleID else { return nil }
         let key = bundleID as NSString

@@ -68,13 +68,34 @@ nonisolated struct BulkListing: Sendable {
 /// without asking LaunchServices or a FileProvider per item, which is what
 /// `URLResourceKey.isPackageKey` does.
 ///
-/// A directory is a package when either (a) its path extension maps to a
-/// `UTType` conforming to `.package`, or (b) its Finder info has the
-/// `kHasBundle` bit set. The extension answer is cached per lowercased
-/// extension for the life of the process, so the type database is asked about
-/// each distinct extension once; the FSEvents filter shares the cache.
+/// A directory is a package when either (a) its path extension is one of
+/// `knownPackageExtensions` or maps to a `UTType` conforming to `.package`,
+/// or (b) its Finder info has the `kHasBundle` bit set. The `UTType` answer is
+/// cached per lowercased extension for the life of the process, so the type
+/// database is asked about each distinct extension once; the FSEvents filter
+/// shares the cache.
 final nonisolated class PackageClassifier {
     private static let byExtension = OSAllocatedUnfairLock(initialState: [String: Bool]())
+
+    /// Data bundles that must stay opaque even where the type database can't
+    /// say so. Lightroom's `.lrdata` preview caches (tens of thousands of
+    /// files each) have no registered type unless Lightroom is installed and
+    /// no Finder bundle bit, so the `UTType` check alone indexed every file
+    /// inside them. The rest are listed for the same reason: their owning app
+    /// may be missing on this Mac, and their insides are never what a person
+    /// searching for files means.
+    static let knownPackageExtensions: Set<String> = [
+        // Media libraries and caches.
+        "lrdata", "lrcat-data", "photoslibrary", "photolibrary", "musiclibrary", "tvlibrary",
+        "imovielibrary", "fcpbundle", "fcpcache",
+        // Virtual machines and disk images.
+        "vmwarevm", "pvm", "sparsebundle",
+        // Developer bundles and projects.
+        "xcodeproj", "xcworkspace", "playground", "app", "bundle", "framework", "kext", "plugin", "appex",
+        "prefpane",
+        // Document packages.
+        "rtfd", "pages", "numbers", "key",
+    ]
 
     func isPackage(name: String, finderFlags: UInt16) -> Bool {
         finderFlags & BulkDirectoryWalker.hasBundleFinderFlag != 0 || Self.hasPackageExtension(name)
@@ -85,6 +106,9 @@ final nonisolated class PackageClassifier {
         guard let dot = name.lastIndex(of: "."), dot != name.startIndex else { return false }
         let ext = name[name.index(after: dot)...].lowercased()
         guard !ext.isEmpty else { return false }
+        if self.knownPackageExtensions.contains(ext) {
+            return true
+        }
         if let cached = self.byExtension.withLock({ $0[ext] }) {
             return cached
         }

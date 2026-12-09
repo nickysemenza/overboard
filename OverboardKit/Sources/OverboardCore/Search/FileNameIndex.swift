@@ -127,6 +127,7 @@ public actor FileNameIndex {
                 arguments: [generation]
             )
         }
+        try await self.shrinkMemory()
     }
 
     /// Abandons only the temporary seen set. Persistent entries already read
@@ -134,6 +135,15 @@ public actor FileNameIndex {
     public func discardScan(_ scanID: String) async throws {
         try await self.database.write { db in
             try db.execute(sql: "DELETE FROM temp.file_scan_seen WHERE scanID = ?", arguments: [scanID])
+        }
+        try await self.shrinkMemory()
+    }
+
+    /// Hands the writer's idle page-cache memory back to the OS after bulk
+    /// work. Runs outside the write's transaction, once its pages are clean.
+    private func shrinkMemory() async throws {
+        try await self.database.writeWithoutTransaction { db in
+            try db.execute(sql: "PRAGMA shrink_memory")
         }
     }
 
@@ -173,6 +183,7 @@ public actor FileNameIndex {
             try db.execute(sql: "DELETE FROM file_entry")
             try db.execute(sql: "DELETE FROM scan_state")
         }
+        try await self.shrinkMemory()
     }
 
     public func retainRoots(_ roots: [String]) async throws {
@@ -210,23 +221,42 @@ extension FileNameIndex {
     /// Stamped into `PRAGMA user_version`. Bumping it makes every existing
     /// index run `compactIfNeeded()` once more on its next open; a freshly
     /// created index is stamped immediately since it has nothing to reclaim.
-    static let maintenanceVersion = 1
+    ///
+    /// - 1: compacted FTS segments bloated by scans that rewrote every row.
+    /// - 2: rebuilt `file_fts` without noise rows (see `migrateTriggers`).
+    static let maintenanceVersion = 2
 
-    /// One-shot compaction for an index written before scans stopped rewriting
-    /// every row: each of those rewrites fired the FTS trigger, and FTS5 keeps
-    /// the deleted postings in its segments until a merge — so `VACUUM` alone
-    /// reclaims nothing (the freelist is empty), and `'optimize'` has to merge
-    /// first. Stamps `user_version` so it never runs twice; returns whether it
-    /// compacted. Run before any scan holds the connection.
+    /// One-shot maintenance for an index written by an older build. Refills
+    /// `file_fts` from the clean rows only — the triggers now keep noise out,
+    /// but an older index still holds every noise row's trigrams. FTS5's own
+    /// `'rebuild'` can't be used: on an external-content table it re-reads
+    /// every `file_entry` row, noise included. The refill also drops deleted
+    /// postings that older scans left behind by rewriting every row (FTS5
+    /// keeps those until a merge, which is why `VACUUM` alone reclaims
+    /// nothing); `'optimize'` then merges the fresh segments into one.
+    /// Stamps `user_version` so it never runs twice; returns whether it ran.
+    /// Run before any scan holds the connection.
     public func compactIfNeeded() async throws -> Bool {
         // VACUUM can't run inside a transaction, hence `writeWithoutTransaction`.
-        try await self.database.writeWithoutTransaction { db in
+        let compacted = try await self.database.writeWithoutTransaction { db in
             let version = try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
             guard version < Self.maintenanceVersion else { return false }
-            try db.execute(sql: "INSERT INTO file_fts(file_fts) VALUES('optimize')")
+            try db.inTransaction {
+                try db.execute(sql: "INSERT INTO file_fts(file_fts) VALUES('delete-all')")
+                try db.execute(sql: """
+                INSERT INTO file_fts(rowid, foldedName, foldedPath)
+                SELECT rowid, foldedName, foldedPath FROM file_entry WHERE isNoise = 0
+                """)
+                try db.execute(sql: "INSERT INTO file_fts(file_fts) VALUES('optimize')")
+                return .commit
+            }
             try db.execute(sql: "VACUUM")
             try db.execute(sql: "PRAGMA user_version = \(Self.maintenanceVersion)")
             return true
         }
+        if compacted {
+            try await self.shrinkMemory()
+        }
+        return compacted
     }
 }
