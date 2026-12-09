@@ -28,6 +28,18 @@ public extension OverboardDatabase {
         }
     }
 
+    /// Clipboard history is a few MB on disk, so SQLite's default 8 MB page
+    /// cache per connection (and GRDB's default of five readers) mostly holds
+    /// memory the app never reads back.
+    internal static var poolConfiguration: Configuration {
+        var configuration = Configuration()
+        configuration.maximumReaderCount = 2
+        configuration.prepareDatabase { db in
+            try db.execute(sql: "PRAGMA cache_size = -2000")
+        }
+        return configuration
+    }
+
     static func openRecoverably(at directory: URL) throws -> BootstrapResult {
         let fileManager = FileManager.default
         try fileManager.createDirectory(
@@ -35,7 +47,7 @@ public extension OverboardDatabase {
         )
         let databaseURL = directory.appendingPathComponent("overboard.sqlite")
         let existing = fileManager.fileExists(atPath: databaseURL.path)
-        let pool = try DatabasePool(path: databaseURL.path)
+        let pool = try DatabasePool(path: databaseURL.path, configuration: Self.poolConfiguration)
         let migrator = Migrations.migrator
         let needsMigration = try pool.read { try !migrator.hasCompletedMigrations($0) }
         var backupURL: URL?

@@ -40,6 +40,7 @@ extension DrawerView {
                 index: index,
                 isSelected: self.viewModel.isIndexSelected(index),
                 store: self.viewModel.storeForCards,
+                isPanelVisible: self.viewModel.isPanelVisible,
                 applicableActions: self.viewModel.isIndexSelected(index)
                     ? self.viewModel.applicableActions
                     : ClipAction.applicable(to: [item]),

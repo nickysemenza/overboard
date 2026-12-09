@@ -127,6 +127,7 @@ public actor FileNameIndex {
                 arguments: [generation]
             )
         }
+        try await self.shrinkMemory()
     }
 
     /// Abandons only the temporary seen set. Persistent entries already read
@@ -135,6 +136,19 @@ public actor FileNameIndex {
         try await self.database.write { db in
             try db.execute(sql: "DELETE FROM temp.file_scan_seen WHERE scanID = ?", arguments: [scanID])
         }
+        try await self.shrinkMemory()
+    }
+
+    /// Hands idle page-cache and statement-cache memory back to the OS after
+    /// bulk work, and closes idle WAL reader connections. Runs outside the
+    /// write's transaction, once its pages are clean.
+    private func shrinkMemory() async throws {
+        try await self.database.writeWithoutTransaction { db in
+            _ = try? db.execute(sql: "PRAGMA wal_checkpoint(TRUNCATE)")
+            try db.execute(sql: "PRAGMA shrink_memory")
+            db.releaseMemory()
+        }
+        (self.database as? DatabasePool)?.releaseMemoryEventually()
     }
 
     /// Replaces every file's last-opened date with Spotlight's latest answer.
@@ -164,6 +178,7 @@ public actor FileNameIndex {
                 try db.execute(sql: "UPDATE file_entry SET lastOpenedAt = ? WHERE path = ?", arguments: [date, path])
             }
         }
+        try await self.shrinkMemory()
     }
 
     /// Drops all entries and the scan history that vouched for them.
@@ -171,8 +186,12 @@ public actor FileNameIndex {
         try Task.checkCancellation()
         try await self.database.write { db in
             try db.execute(sql: "DELETE FROM file_entry")
+            // Wipe any postings left behind by an uncompacted older schema
+            // whose noise rows were indexed before the `isNoise = 0` trigger guard.
+            try db.execute(sql: "INSERT INTO file_fts(file_fts) VALUES('delete-all')")
             try db.execute(sql: "DELETE FROM scan_state")
         }
+        try await self.shrinkMemory()
     }
 
     public func retainRoots(_ roots: [String]) async throws {
@@ -210,23 +229,45 @@ extension FileNameIndex {
     /// Stamped into `PRAGMA user_version`. Bumping it makes every existing
     /// index run `compactIfNeeded()` once more on its next open; a freshly
     /// created index is stamped immediately since it has nothing to reclaim.
-    static let maintenanceVersion = 1
+    ///
+    /// - 1: compacted FTS segments bloated by scans that rewrote every row.
+    /// - 2: rebuilt `file_fts` without noise rows (see `migrateTriggers`).
+    static let maintenanceVersion = 2
 
-    /// One-shot compaction for an index written before scans stopped rewriting
-    /// every row: each of those rewrites fired the FTS trigger, and FTS5 keeps
-    /// the deleted postings in its segments until a merge — so `VACUUM` alone
-    /// reclaims nothing (the freelist is empty), and `'optimize'` has to merge
-    /// first. Stamps `user_version` so it never runs twice; returns whether it
-    /// compacted. Run before any scan holds the connection.
+    /// One-shot maintenance for an index written by an older build. Refills
+    /// `file_fts` from the clean rows only — the triggers now keep noise out,
+    /// but an older index still holds every noise row's trigrams. FTS5's own
+    /// `'rebuild'` can't be used: on an external-content table it re-reads
+    /// every `file_entry` row, noise included. The refill also drops deleted
+    /// postings that older scans left behind by rewriting every row (FTS5
+    /// keeps those until a merge, which is why `VACUUM` alone reclaims
+    /// nothing); `'optimize'` then merges the fresh segments into one.
+    /// Stamps `user_version` so it never runs twice; returns whether it ran.
+    /// Run before any scan holds the connection.
     public func compactIfNeeded() async throws -> Bool {
         // VACUUM can't run inside a transaction, hence `writeWithoutTransaction`.
-        try await self.database.writeWithoutTransaction { db in
+        let compacted = try await self.database.writeWithoutTransaction { db in
             let version = try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
-            guard version < Self.maintenanceVersion else { return false }
-            try db.execute(sql: "INSERT INTO file_fts(file_fts) VALUES('optimize')")
+            let pageCount = try Int.fetchOne(db, sql: "PRAGMA page_count") ?? 0
+            let freelistCount = try Int.fetchOne(db, sql: "PRAGMA freelist_count") ?? 0
+            let bloated = pageCount >= 1000 && freelistCount * 10 >= pageCount
+            guard version < Self.maintenanceVersion || bloated else { return false }
+            try db.inTransaction {
+                try db.execute(sql: "INSERT INTO file_fts(file_fts) VALUES('delete-all')")
+                try db.execute(sql: """
+                INSERT INTO file_fts(rowid, foldedName, foldedPath)
+                SELECT rowid, foldedName, foldedPath FROM file_entry WHERE isNoise = 0
+                """)
+                try db.execute(sql: "INSERT INTO file_fts(file_fts) VALUES('optimize')")
+                return .commit
+            }
             try db.execute(sql: "VACUUM")
             try db.execute(sql: "PRAGMA user_version = \(Self.maintenanceVersion)")
             return true
         }
+        if compacted {
+            try await self.shrinkMemory()
+        }
+        return compacted
     }
 }

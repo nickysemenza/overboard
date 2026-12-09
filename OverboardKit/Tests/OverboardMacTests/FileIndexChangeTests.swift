@@ -92,4 +92,60 @@ struct FileIndexChangeTests {
         #expect(!service.dirtyPaths.contains("/fixture/local"))
         #expect(!service.dirtyPaths.contains("/fixture/cloud"))
     }
+
+    /// The 513th change landing in a folder no other change shares used to
+    /// promote the whole root (for home, a 300K-entry rescan) to `.subtree`.
+    @Test func overflowNeverPromotesTheRootToARecursiveRescan() throws {
+        let root = URL(fileURLWithPath: "/fixture", isDirectory: true)
+        let service = try self.service(roots: [root])
+        for offset in 0 ..< 512 {
+            service.enqueueChange("/fixture/busy/dir-\(offset)/file.txt")
+        }
+        service.enqueueChange("/fixture/quiet/inner/lonely.txt")
+        #expect(service.dirtyScopes[root.path] == nil)
+        #expect(service.dirtyScopes["/fixture/busy"] == .subtree)
+        #expect(service.dirtyPaths.contains("/fixture/quiet/inner/lonely.txt"))
+        #expect(service.dirtyPaths.count <= 512)
+    }
+
+    @Test func overflowAcrossTwoBusySubtreesCollapsesEachOnItsOwn() throws {
+        let root = URL(fileURLWithPath: "/fixture", isDirectory: true)
+        let service = try self.service(roots: [root])
+        for offset in 0 ..< 400 {
+            service.enqueueChange("/fixture/a/deep/dir-\(offset)/file.txt")
+            service.enqueueChange("/fixture/b/dir-\(offset)/file.txt")
+        }
+        #expect(service.dirtyScopes[root.path] != .subtree)
+        #expect(service.dirtyPaths.count <= 512)
+        #expect(service.dirtyPaths.allSatisfy { $0.hasPrefix("/fixture/a/") || $0.hasPrefix("/fixture/b/") })
+    }
+
+    @Test func scatteredTopLevelChangesStayQueuedRatherThanRescanningTheRoot() throws {
+        let root = URL(fileURLWithPath: "/fixture", isDirectory: true)
+        let service = try self.service(roots: [root])
+        for offset in 0 ..< 600 {
+            service.enqueueChange("/fixture/folder-\(offset)/file.txt")
+        }
+        #expect(service.dirtyScopes[root.path] == nil)
+        #expect(service.dirtyPaths.count == 600)
+        // The root's own entries, by contrast, collapse onto a shallow pass.
+        for offset in 0 ..< 600 {
+            service.enqueueChange("/fixture/file-\(offset).txt")
+        }
+        #expect(service.dirtyScopes[root.path] == .children)
+    }
+
+    /// A single-component root (`/Applications`, `/fixture`) whose own path
+    /// arrives while the queue is already full used to walk `parent = "/"`
+    /// forever looking for `root.path`.
+    @Test func overflowOnSingleComponentRootPathItselfTerminatesCleanly() throws {
+        let root = URL(fileURLWithPath: "/fixture", isDirectory: true)
+        let service = try self.service(roots: [root])
+        for offset in 0 ..< 512 {
+            service.enqueueChange("/fixture/busy/dir-\(offset)/file.txt")
+        }
+        service.enqueueChange(root.path, scope: .entry)
+        #expect(service.dirtyScopes[root.path] != .subtree)
+        #expect(service.dirtyScopes["/fixture/busy"] == .subtree)
+    }
 }

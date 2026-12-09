@@ -7,6 +7,9 @@ struct ItemCardView: View {
     let index: Int
     let isSelected: Bool
     let store: ClipStore
+    /// Mirrors `DrawerViewModel.isPanelVisible`; an offscreen card defers its
+    /// syntax highlighting (see `loadCodeHighlight()`).
+    var isPanelVisible = true
     var applicableActions: [ClipAction] = []
     var onRunAction: (ClipAction) -> Void = { _ in }
     var onPinToggle: () -> Void = {}
@@ -57,6 +60,13 @@ struct ItemCardView: View {
         }
         .onChange(of: self.colorScheme) {
             Task { await self.loadCodeHighlight() }
+        }
+        // Also refreshes a highlight left in the old appearance by a
+        // light/dark flip that happened while the drawer was hidden.
+        .onChange(of: self.isPanelVisible) { _, visible in
+            if visible {
+                Task { await self.loadCodeHighlight() }
+            }
         }
         .contextMenu {
             Button("Paste") { self.onPaste(.full) }

@@ -148,7 +148,7 @@ struct FileNameIndexTests {
         }
 
         // A fresh index is stamped current and has nothing to reclaim.
-        #expect(try await userVersion() == 1)
+        #expect(try await userVersion() == FileNameIndex.maintenanceVersion)
         #expect(try await index.compactIfNeeded() == false)
 
         // An index from before the stamp existed: compact exactly once, and
@@ -159,7 +159,7 @@ struct FileNameIndexTests {
         try await index.upsert([self.entry("/fixture/report.pdf", generation: "two")], seenIn: "two")
         try await index.finishScan(root: "/fixture", generation: "two")
         #expect(try await index.compactIfNeeded() == true)
-        #expect(try await userVersion() == 1)
+        #expect(try await userVersion() == FileNameIndex.maintenanceVersion)
         #expect(try await index.compactIfNeeded() == false)
         #expect(try await index.search("report").count == 1)
         #expect(try await index.search("stale").isEmpty)

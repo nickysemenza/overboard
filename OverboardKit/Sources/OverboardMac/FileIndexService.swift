@@ -59,6 +59,25 @@ public final class FileIndexService {
     var refreshTask: Task<Void, Never>?
     var lastOpenedTask: Task<Void, Never>?
     var eventStreams: [FSEventStreamRef] = []
+    /// The stream over home's visible top-level folders (one of
+    /// `eventStreams`), and the folders it was started with. Home itself is
+    /// never an FSEvents path: watching it would report `~/Library` and every
+    /// dot-directory, far more than the eight exclusion slots can hold back.
+    var homeStream: FSEventStreamRef?
+    var homeStreamDirectories: [String] = []
+    /// The event ID the home stream was started from, for bridging a restart
+    /// before the stream has delivered anything.
+    var homeStreamStartID = FSEventStreamEventId(kFSEventStreamEventIdSinceNow)
+    /// Home's folders changed while a history replay was still pending; the
+    /// restart waits for the replay so its `HistoryDone` stays counted.
+    var homeStreamNeedsRestart = false
+    /// A vnode watch on home itself: its own entries (top-level files, and
+    /// folders appearing or disappearing) are what the home stream can't see.
+    var homeSource: DispatchSourceFileSystemObject?
+    /// The directory watched as home. Tests point it at a temporary folder.
+    var homeOverride: String?
+    /// The delay the pending `refreshTask` was scheduled with.
+    var scheduledRefreshDelay: Duration?
     /// FSEvents callbacks run here, off the main thread, and are filtered
     /// before anything reaches the main actor.
     let eventQueue = DispatchQueue(label: "com.nickysemenza.overboard.file-index-events")
@@ -72,7 +91,8 @@ public final class FileIndexService {
     var pendingHistoryStreams = 0
     var isProgressBlocked = false
     /// When the oldest drop still awaiting its recovery rescan arrived; see
-    /// `scheduleLossRecovery`.
+    /// `scheduleLossRecovery`. Recorded even while a pass is running, so the
+    /// pass hands off to the quiet-period wait instead of rescanning at once.
     var pendingLossSince: ContinuousClock.Instant?
     var verifiedEventID: UInt64 = 0
     var persistedEventID: UInt64 = 0
@@ -223,9 +243,9 @@ public final class FileIndexService {
             self.index = try FileNameIndex(url: directory.appendingPathComponent("filenames.sqlite"))
         }
         guard let index = self.index else { return }
-        // Runs once per index, before any scan holds the connection; a few
-        // seconds on a bloated pre-existing file (still under the
-        // "Preparing file search…" status `rebuild()` set), a no-op ever after.
+        // Runs before any scan or mutation touches `file_entry` so an older
+        // index whose `file_fts` still holds noise postings is rebuilt cleanly
+        // before the new `isNoise = 0` delete/update triggers run.
         _ = try await index.compactIfNeeded()
         try Task.checkCancellation()
         if clear {
@@ -243,6 +263,13 @@ public final class FileIndexService {
         )
         try Task.checkCancellation()
         self.watch(roots, since: resumed.values.min())
+        // Home is watched through its visible child folders plus a vnode
+        // watcher that only sees changes after launch, so a resumed home root
+        // needs a shallow children reconcile to catch top-level files and
+        // folders added, removed, or renamed while Overboard wasn't running.
+        if resumed[self.watchedHome] != nil {
+            self.enqueueChange(self.watchedHome, scope: .children)
+        }
         let initialCount = try await index.count()
         try Task.checkCancellation()
         self.fileCount = initialCount
@@ -250,13 +277,17 @@ public final class FileIndexService {
             try await self.scanRoot(root, exclusions: exclusions, configHash: configHash, index: index)
             guard !Task.isCancelled else { return }
         }
+        // Reclaim freelist bloat if a version-bumped rescan just deleted a
+        // large number of entries (such as newly recognized opaque packages).
+        _ = try await index.compactIfNeeded()
+        try Task.checkCancellation()
         self.isIndexing = false
         self.status = Self.statusMessage(fileCount: self.fileCount, hasIssues: !self.issues.isEmpty)
         self.startLastOpenedSync(index: index)
         self.onChange()
         self.signalReconcile()
         if !self.dirtyPaths.isEmpty {
-            self.scheduleRefresh()
+            self.scheduleFollowUpRefresh(delay: .seconds(3))
         }
     }
 

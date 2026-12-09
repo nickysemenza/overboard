@@ -7,8 +7,12 @@ nonisolated struct FileIndexEventBatch: Sendable {
     var paths: [String] = []
     var flags: [FSEventStreamEventFlags] = []
     /// UserDropped / KernelDropped / EventIdsWrapped: individual paths can no
-    /// longer be trusted, so every root needs a recursive rescan.
+    /// longer be trusted, so every root the stream covers needs a recursive
+    /// rescan.
     var lost = false
+    /// The roots the delivering stream covers. A drop on one stream says
+    /// nothing about another stream's roots, so only these are rescanned.
+    var affectedRoots: [String] = []
     /// The end of a `sinceWhen` replay: everything after it is live.
     var historyDone = false
     /// Highest event ID in the callback, counting the events the filter
@@ -133,13 +137,21 @@ nonisolated struct FileIndexEventFilter: Sendable {
 final nonisolated class FileIndexEventSink: Sendable {
     let filter: FileIndexEventFilter
     let generation: Int
+    /// The roots this sink's stream covers, stamped on every batch.
+    let roots: [String]
+    /// Whether this stream's `HistoryDone` settles a replay the service is
+    /// waiting on. A stream restarted mid-session replays a few seconds to
+    /// bridge the swap, which nothing counted, so its marker is dropped.
+    let countsHistory: Bool
     private let deliver: @Sendable (FileIndexEventBatch, Int) -> Void
 
-    init(filter: FileIndexEventFilter, generation: Int,
+    init(filter: FileIndexEventFilter, generation: Int, roots: [String] = [], countsHistory: Bool = true,
          deliver: @escaping @Sendable (FileIndexEventBatch, Int) -> Void)
     {
         self.filter = filter
         self.generation = generation
+        self.roots = roots
+        self.countsHistory = countsHistory
         self.deliver = deliver
     }
 
@@ -171,7 +183,11 @@ final nonisolated class FileIndexEventSink: Sendable {
     }
 
     func receive(paths: [String], flags: [FSEventStreamEventFlags], eventIDs: [FSEventStreamEventId]) {
-        let batch = self.filter.batch(paths: paths, flags: flags, lastEventID: eventIDs.max() ?? 0)
+        var batch = self.filter.batch(paths: paths, flags: flags, lastEventID: eventIDs.max() ?? 0)
+        batch.affectedRoots = self.roots
+        if !self.countsHistory {
+            batch.historyDone = false
+        }
         self.deliver(batch, self.generation)
     }
 }

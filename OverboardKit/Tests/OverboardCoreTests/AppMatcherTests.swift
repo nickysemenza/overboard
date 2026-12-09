@@ -137,4 +137,42 @@ struct AppMatcherTests {
         let aliases = AppMatcher.parseAliases("café = Notes")
         #expect(AppMatcher.rank(query: "cafe", names: names, aliases: aliases).first == 1)
     }
+
+    // MARK: - Folding
+
+    private static func foundationFold(_ string: String, locale: Locale) -> String {
+        string.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: locale)
+    }
+
+    @Test func asciiFastPathMatchesFoundationInEveryLocale() {
+        let ascii = String((0 ..< 128).map { Character(Unicode.Scalar(UInt8($0))) })
+        let samples = [ascii, "IMG_0001.JPG", "/Users/Me/Documents/Read Me.TXT", "already lower", "", "I", "i"]
+        for identifier in Locale.availableIdentifiers {
+            let locale = Locale(identifier: identifier)
+            for sample in samples {
+                #expect(AppMatcher.fold(sample, locale: locale) == Self.foundationFold(sample, locale: locale),
+                        "\(identifier): \(sample)")
+            }
+        }
+    }
+
+    @Test func turkicLocalesStillFoldCapitalIToDotless() {
+        for identifier in ["tr_TR", "az_AZ", "en_US", "de_DE", "lt_LT"] {
+            let locale = Locale(identifier: identifier)
+            #expect(AppMatcher.fold("IMG Inbox", locale: locale) == Self.foundationFold("IMG Inbox", locale: locale))
+        }
+        #expect(AppMatcher.fold("IMG", locale: Locale(identifier: "tr_TR")) == "\u{131}mg")
+        #expect(AppMatcher.fold("IMG", locale: Locale(identifier: "en_US")) == "img")
+    }
+
+    @Test func nonASCIIFallsBackToFoundation() {
+        let samples = [
+            "Caf\u{E9}", "Cafe\u{301}", "R\u{C9}SUM\u{C9}.PDF", "Stra\u{DF}e", "\u{130}stanbul", "\u{1F600} Notes",
+            "\u{FF21}\u{FF22}", "\u{2160} Chapter", "Na\u{EF}ve/\u{C5}ngstr\u{F6}m",
+        ]
+        for sample in samples {
+            #expect(AppMatcher.fold(sample) == Self.foundationFold(sample, locale: .current), "\(sample)")
+        }
+        #expect(AppMatcher.fold("Caf\u{E9}") == "cafe")
+    }
 }

@@ -243,8 +243,16 @@ public nonisolated enum FileMetadataScanner {
                 try Task.checkCancellation()
                 try await budget.yieldIfNeeded()
                 guard self.isIndexable(metadata) else { continue }
-                let path = self.join(directory, metadata.name)
-                guard context.policy.owner(ofPath: path)?.path == context.rootPath else { continue }
+                // Kernel names can be NFD while `FileIndexPathPolicy` compares
+                // NFC UTF-8 bytes; ASCII names (the common case) skip Foundation.
+                let name = metadata.name.utf8.allSatisfy { $0 < 0x80 }
+                    ? metadata.name
+                    : metadata.name.precomposedStringWithCanonicalMapping
+                let path = self.join(directory, name)
+                // `pending` only ever holds directories the root owns.
+                guard context.policy.ownsChild(
+                    name: name, path: path, inDirectory: directory, ownedBy: context.rootPath
+                ) else { continue }
                 if metadata.isDirectory, !self.isPackage(metadata, classifier: context.classifier) {
                     pending.append(path)
                 }

@@ -47,11 +47,14 @@ extension FileMetadataScanner {
                                      state: ChildrenScanState) async throws
     {
         guard self.isIndexable(metadata) else { return }
-        let path = self.join(directory, metadata.name)
+        // NFD names from the kernel must match the precomposed (NFC) paths
+        // stored in the index and compared byte-wise by `FileIndexPathPolicy`.
+        let name = metadata.name.utf8.allSatisfy { $0 < 0x80 }
+            ? metadata.name
+            : metadata.name.precomposedStringWithCanonicalMapping
+        let path = self.join(directory, name)
         guard context.policy.owner(ofPath: path)?.path == context.root.path else { return }
-        // NFD names from the kernel must compare equal to the precomposed
-        // paths the index stores.
-        let canonicalPath = path.precomposedStringWithCanonicalMapping
+        let canonicalPath = path.utf8.allSatisfy { $0 < 0x80 } ? path : path.precomposedStringWithCanonicalMapping
         state.seen.insert(canonicalPath)
         if metadata.isDirectory, !self.isPackage(metadata, classifier: context.classifier) {
             if context.known[canonicalPath]?.isDirectory != true {

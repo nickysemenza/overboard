@@ -33,11 +33,11 @@ public struct IndexedFile: Codable, Sendable, FetchableRecord, PersistableRecord
     ) {
         // APFS can enumerate a canonically equivalent spelling different from
         // a URL supplied by the caller. SQLite's binary keys must agree.
-        self.path = path.precomposedStringWithCanonicalMapping
+        self.path = Self.precomposed(path)
         self.name = name
         self.foldedName = AppMatcher.fold(name)
         self.foldedPath = AppMatcher.fold(self.path)
-        self.root = root.precomposedStringWithCanonicalMapping
+        self.root = Self.precomposed(root)
         self.generation = generation
         self.modifiedAt = modifiedAt
         self.availability = availability
@@ -45,6 +45,12 @@ public struct IndexedFile: Codable, Sendable, FetchableRecord, PersistableRecord
         self.location = location
         self.isNoise = isNoise
         self.lastOpenedAt = lastOpenedAt
+    }
+
+    /// ASCII is already precomposed; Foundation would bridge it to NSString
+    /// and back for nothing on every indexed entry.
+    private static func precomposed(_ string: String) -> String {
+        string.utf8.allSatisfy { $0 < 0x80 } ? string : string.precomposedStringWithCanonicalMapping
     }
 
     public var result: LauncherResult {

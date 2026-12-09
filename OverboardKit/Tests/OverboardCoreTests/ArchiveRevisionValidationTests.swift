@@ -68,7 +68,7 @@ struct ArchiveRevisionValidationTests {
     }
 
     @Test(arguments: ArchiveCounterField.allCases)
-    func negativeItemCountersAreInvalid(field: ArchiveCounterField) throws {
+    func negativeItemCountersAreInvalid(field: ArchiveCounterField) {
         let now = Date()
         let item = ClipItem(
             contentHash: String(repeating: "a", count: 64), kind: .text, previewText: nil,
@@ -79,7 +79,7 @@ struct ArchiveRevisionValidationTests {
         #expect(throws: ClipArchive.Failure.self) { try ArchiveValidation.record(record) }
     }
 
-    @Test func maximumRepresentationSizeIsInvalid() throws {
+    @Test func maximumRepresentationSizeIsInvalid() {
         let rep = ClipArchive.Rep(uti: WellKnownUTI.plainText, data: Data(), byteSize: Int.max)
         #expect(throws: ClipArchive.Failure.self) {
             try ArchiveValidation.representation(rep, limits: .init(), manifest: nil)
@@ -89,7 +89,7 @@ struct ArchiveRevisionValidationTests {
     @Test(arguments: [
         ClipArchive.SettingValue.integer(Int.max), .counts(["snippet": Int.max]), .counts(["snippet": -1]),
     ])
-    func unsupportedSettingsCountersAreInvalid(value: ClipArchive.SettingValue) throws {
+    func unsupportedSettingsCountersAreInvalid(value: ClipArchive.SettingValue) {
         let settings = ClipArchive.Settings(namespace: "test", version: 1, values: ["counter": value])
         #expect(throws: ClipArchive.Failure.self) { try ArchiveValidation.settings(settings) }
     }

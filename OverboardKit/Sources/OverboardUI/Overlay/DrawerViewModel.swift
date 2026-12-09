@@ -94,6 +94,12 @@ public final class DrawerViewModel {
     /// to what the content actually needs (the saved-search chip bar comes
     /// and goes). `nil` until the drawer has laid out once.
     public internal(set) var collapsedShellHeight: CGFloat?
+    /// False while the panel is built but offscreen (prewarmed at launch, or
+    /// hidden after a summon). Cards skip syntax highlighting then, so
+    /// prewarming never boots Highlightr's ~50 MB JavaScript engine for cards
+    /// nobody sees; they highlight when the drawer is shown. Defaults to true
+    /// so previews and snapshot tests render exactly as before.
+    public internal(set) var isPanelVisible = true
 
     let store: ClipStore
     /// `internal`: cancelled and restarted from `jump(toItemID:)` in the

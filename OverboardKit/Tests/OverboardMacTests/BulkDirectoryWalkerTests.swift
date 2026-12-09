@@ -14,6 +14,21 @@ struct BulkDirectoryWalkerTests {
         #expect(classifier.isPackage(name: "foo.v2", finderFlags: BulkDirectoryWalker.hasBundleFinderFlag))
     }
 
+    /// Lightroom's caches have a dynamic `UTType` and no bundle bit, so only
+    /// the known-extension list keeps the scanner out of them.
+    @Test func treatsUnregisteredDataBundlesAsPackages() {
+        let classifier = PackageClassifier()
+        for name in [
+            "Lightroom Catalog Previews.lrdata", "Lightroom Catalog Smart Previews.LRDATA",
+            "Lightroom Catalog.lrcat-data", "Windows.pvm", "Backup.sparsebundle", "Overboard.xcodeproj",
+        ] {
+            #expect(classifier.isPackage(name: name, finderFlags: 0), "\(name)")
+            #expect(PackageClassifier.hasPackageExtension(name), "\(name)")
+        }
+        #expect(!classifier.isPackage(name: "Lightroom Catalog.lrcat", finderFlags: 0))
+        #expect(!classifier.isPackage(name: "photos.library-notes", finderFlags: 0))
+    }
+
     @Test func listsMetadataWithoutFollowingSymlinks() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root.appendingPathComponent("dir.v2"),
