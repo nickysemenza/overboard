@@ -40,6 +40,13 @@ public final class ClipboardMonitor {
     public let snapshots: AsyncStream<PasteboardSnapshot>
     private let continuation: AsyncStream<PasteboardSnapshot>.Continuation
     private var timer: Timer?
+    /// Between `start()` and `stop()`. Distinct from `timer != nil`: the timer
+    /// is torn down while the Mac (or its screens, or this login session) is
+    /// asleep, but the monitor is still running and resumes on wake.
+    private var isRunning = false
+    private var isPausedForSleep = false
+    private var sleepWakeObservers: [NSObjectProtocol] = []
+    private let workspaceNotificationCenter: NotificationCenter
     private var admission = CaptureAdmission()
     private var lastChangeCount: Int
     private let pasteboard: NSPasteboard
@@ -53,6 +60,7 @@ public final class ClipboardMonitor {
     public convenience init() {
         self.init(
             pasteboard: .general,
+            workspaceNotificationCenter: NSWorkspace.shared.notificationCenter,
             secureInputEnabled: { IsSecureEventInputEnabled() },
             sourceApplication: {
                 let application = NSWorkspace.shared.frontmostApplication
@@ -63,12 +71,14 @@ public final class ClipboardMonitor {
 
     init(
         pasteboard: NSPasteboard,
+        workspaceNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
         bufferCapacity: Int = 8,
         captureLimits: CaptureLimits = .init(),
         secureInputEnabled: @escaping () -> Bool = { false },
         sourceApplication: @escaping () -> (bundleID: String?, name: String?) = { (nil, nil) }
     ) {
         self.pasteboard = pasteboard
+        self.workspaceNotificationCenter = workspaceNotificationCenter
         self.captureLimits = captureLimits
         self.secureInputEnabled = secureInputEnabled
         self.sourceApplication = sourceApplication
@@ -79,16 +89,52 @@ public final class ClipboardMonitor {
         )
     }
 
+    isolated deinit {
+        self.stop()
+    }
+
     public func start() {
-        guard timer == nil else { return }
+        guard !self.isRunning else { return }
+        self.isRunning = true
+        self.isPausedForSleep = false
         self.admission.invalidate()
         self.admission = CaptureAdmission()
         self.lastChangeCount = self.pasteboard.changeCount
+        self.observeSleepAndWake()
+        self.schedulePollTimer()
+    }
+
+    public func stop() {
+        self.isRunning = false
+        self.isPausedForSleep = false
+        self.admission.invalidate()
+        self.invalidatePollTimer()
+        for observer in self.sleepWakeObservers {
+            self.workspaceNotificationCenter.removeObserver(observer)
+        }
+        self.sleepWakeObservers = []
+    }
+
+    /// Whether the poll timer is currently scheduled. Internal for tests.
+    var isPolling: Bool {
+        self.timer?.isValid == true
+    }
+
+    /// One poll. A tick already queued when the monitor paused for sleep (or
+    /// stopped) is dropped; the wake path flushes instead.
+    @discardableResult
+    func pollTick() -> Bool {
+        guard self.isRunning, !self.isPausedForSleep else { return false }
+        return self.flushPendingCapture()
+    }
+
+    private func schedulePollTimer() {
+        guard self.timer == nil else { return }
         // 200 ms: imperceptible capture latency, negligible CPU. .common mode
         // so capture keeps working while menus are tracked.
         let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                _ = self?.flushPendingCapture()
+                _ = self?.pollTick()
             }
         }
         // Tolerance lets the system coalesce these wakeups with other timers
@@ -99,10 +145,59 @@ public final class ClipboardMonitor {
         self.timer = timer
     }
 
-    public func stop() {
-        self.admission.invalidate()
+    private func invalidatePollTimer() {
         self.timer?.invalidate()
         self.timer = nil
+    }
+
+    // MARK: - Sleep and wake
+
+    /// Nobody can copy while the screens are off, the Mac is asleep, or this
+    /// login session is switched out, so five wakeups a second then are pure
+    /// energy cost. Any one of these pauses polling.
+    nonisolated static let pauseNotifications: [Notification.Name] = [
+        NSWorkspace.screensDidSleepNotification,
+        NSWorkspace.willSleepNotification,
+        NSWorkspace.sessionDidResignActiveNotification,
+    ]
+
+    /// Any one of these resumes polling. Deliberately not paired with the
+    /// notification that paused it: a missed pair would leave capture stopped
+    /// for good, while resuming a little early only costs a few polls.
+    nonisolated static let resumeNotifications: [Notification.Name] = [
+        NSWorkspace.screensDidWakeNotification,
+        NSWorkspace.didWakeNotification,
+        NSWorkspace.sessionDidBecomeActiveNotification,
+    ]
+
+    private func observeSleepAndWake() {
+        let center = self.workspaceNotificationCenter
+        let pause = Self.pauseNotifications.map { name in
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.pauseForSleep() }
+            }
+        }
+        let resume = Self.resumeNotifications.map { name in
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.resumeAfterWake() }
+            }
+        }
+        self.sleepWakeObservers = pause + resume
+    }
+
+    private func pauseForSleep() {
+        guard self.isRunning else { return }
+        self.isPausedForSleep = true
+        self.invalidatePollTimer()
+    }
+
+    private func resumeAfterWake() {
+        guard self.isRunning, self.isPausedForSleep else { return }
+        self.isPausedForSleep = false
+        self.schedulePollTimer()
+        // Anything that changed on the pasteboard while paused is captured
+        // now, not a tick later.
+        self.flushPendingCapture()
     }
 
     @discardableResult

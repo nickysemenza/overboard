@@ -34,7 +34,8 @@ public nonisolated struct AutomationTarget: Sendable, Equatable, Identifiable {
 /// works without it. Automation is per-app and only powers back-to-source
 /// provenance. Both are read once this model is first touched and re-read on
 /// every `refresh()` — TCC state changes in System Settings, behind our back,
-/// so app activation counts as a refresh too.
+/// so app activation counts as a refresh too, while a window that could show
+/// that state is open.
 @Observable
 @MainActor
 public final class PermissionService {
@@ -63,6 +64,15 @@ public final class PermissionService {
 
     private var activationObserver: NSObjectProtocol?
 
+    /// When `refresh()` last ran, for any reason; see `refreshForActivation`.
+    @ObservationIgnored private var lastRefreshAt: ContinuousClock.Instant?
+
+    /// Minimum gap between an activation-triggered refresh and the refresh
+    /// before it. Opening Settings or Welcome both activates the app and fires
+    /// the view's `.onAppear` refresh; this collapses the pair (and rapid
+    /// app switching) into one read.
+    static let activationRefreshInterval: Duration = .seconds(2)
+
     /// Private: the live instance is `shared`, whose lifetime is the process's,
     /// so the activation observer below never needs tearing down.
     private init() {
@@ -76,7 +86,7 @@ public final class PermissionService {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.refresh()
+                _ = self?.refreshForActivation(at: .now, hasVisibleWindow: Self.hasVisibleStandardWindow)
             }
         }
         self.refresh()
@@ -201,7 +211,40 @@ public final class PermissionService {
 
     /// Re-reads every permission. Cheap for Accessibility (a local check) and
     /// deferred for Automation, whose per-app TCC reads are synchronous C calls.
+    /// Always runs when called directly; only the automatic activation path is
+    /// gated (see `refreshForActivation`).
     public func refresh() {
+        self.refresh(at: .now)
+    }
+
+    /// The app-activation path. Activation is frequent — rapid app switches,
+    /// the About or Snippets window — and a refresh costs a Launch
+    /// Services lookup plus an Apple Event round trip per Automation target,
+    /// so this only refreshes when a standard window is on screen (Settings
+    /// and Welcome are the only views that show permission state, and both
+    /// refresh on appear anyway) and the last refresh is at least
+    /// `activationRefreshInterval` old. Returns whether it refreshed.
+    @discardableResult
+    func refreshForActivation(at now: ContinuousClock.Instant, hasVisibleWindow: Bool) -> Bool {
+        guard hasVisibleWindow else { return false }
+        if let lastRefreshAt, now - lastRefreshAt < Self.activationRefreshInterval {
+            return false
+        }
+        self.refresh(at: now)
+        return true
+    }
+
+    /// A visible titled window that isn't a panel — Settings, Welcome, and
+    /// the app's other ordinary windows. Excludes the launcher, drawer, emoji
+    /// picker, and HUD (all `NSPanel`s) and the borderless menu-bar item.
+    private static var hasVisibleStandardWindow: Bool {
+        NSApp.windows.contains { window in
+            window.isVisible && window.styleMask.contains(.titled) && !(window is NSPanel)
+        }
+    }
+
+    private func refresh(at now: ContinuousClock.Instant) {
+        self.lastRefreshAt = now
         guard !self.isStubbed else { return }
         self.accessibility = AXIsProcessTrusted() ? .granted : .denied
         self.calendar = CalendarSource.authorization

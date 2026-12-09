@@ -16,13 +16,17 @@ public enum TokenBudget {
     /// to an estimated length and re-counts, for at most
     /// `maxNarrowingRounds` rounds, then returns whatever the last round
     /// produced. `budget <= 0` returns the empty string without calling
-    /// `count`.
+    /// `count`, and so does text whose UTF-8 byte count is within `budget`
+    /// (returned unchanged): no tokenizer emits more than one token per UTF-8
+    /// byte — byte-fallback is the worst case — so such text always fits, and
+    /// skipping `count` saves a model-service round trip for every short clip.
     public static func fit(
         _ text: String,
         budget: Int,
         count: @Sendable (String) async throws -> Int
     ) async throws -> String {
         guard budget > 0 else { return "" }
+        if text.utf8.count <= budget { return text }
 
         var candidate = text
         var tokens = try await count(candidate)

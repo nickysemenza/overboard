@@ -28,13 +28,48 @@ struct TokenBudgetTests {
         #expect(result == text)
     }
 
+    /// No tokenizer emits more than one token per UTF-8 byte, so text with at
+    /// most `budget` bytes fits without asking the model — each skipped count
+    /// is one fewer model-service round trip.
+    @Test(arguments: [1, 10, 11, 3500])
+    func textWithinBudgetInUTF8BytesIsReturnedWithoutCounting(budget: Int) async throws {
+        let text = String(repeating: "a", count: min(budget, 11))
+        let calls = CallCounter()
+        let result = try await TokenBudget.fit(text, budget: budget, count: self.fakeCounter(calls: calls))
+        #expect(result == text)
+        #expect(await calls.count == 0)
+    }
+
+    @Test func textOneByteOverBudgetIsCounted() async throws {
+        let text = String(repeating: "a", count: 11)
+        let calls = CallCounter()
+        // ceil(11 / 4) = 3 tokens: fits, but only `count` can say so.
+        let result = try await TokenBudget.fit(text, budget: 10, count: self.fakeCounter(calls: calls))
+        #expect(result == text)
+        #expect(await calls.count == 1)
+    }
+
+    @Test func shortTextOfMultibyteCharactersIsStillCounted() async throws {
+        // 5 Characters but 10 UTF-8 bytes: under budget by Character count,
+        // over it by bytes, so the byte bound can't vouch for it.
+        let text = "ééééé"
+        #expect(text.utf8.count == 10)
+        let calls = CallCounter()
+        let result = try await TokenBudget.fit(text, budget: 6, count: self.fakeCounter(calls: calls))
+        #expect(result == text)
+        #expect(await calls.count == 1)
+    }
+
     @Test func overBudgetTextShrinksToFitTheBudget() async throws {
         let text = String(repeating: "a", count: 400)
         let budget = 10
-        let result = try await TokenBudget.fit(text, budget: budget, count: self.fakeCounter())
+        let calls = CallCounter()
+        let result = try await TokenBudget.fit(text, budget: budget, count: self.fakeCounter(calls: calls))
         let resultTokens = Int((Double(result.count) / 4).rounded(.up))
         #expect(resultTokens <= budget)
         #expect(result.count < text.count)
+        // The full text, then at least one narrowed candidate.
+        #expect(await calls.count >= 2)
     }
 
     @Test func zeroBudgetReturnsEmptyStringWithoutCountingText() async throws {
