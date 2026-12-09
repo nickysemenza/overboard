@@ -26,7 +26,9 @@ public enum TokenBudget {
         count: @Sendable (String) async throws -> Int
     ) async throws -> String {
         guard budget > 0 else { return "" }
-        if text.utf8.count <= budget { return text }
+        if text.utf8.count <= budget {
+            return text
+        }
 
         var candidate = text
         var tokens = try await count(candidate)
