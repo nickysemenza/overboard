@@ -3,7 +3,6 @@ import Defaults
 import KeyboardShortcuts
 import OverboardCore
 import OverboardMac
-import ServiceManagement
 import SwiftUI
 
 struct GeneralSettingsTab: View {
@@ -138,25 +137,35 @@ struct GeneralSettingsTab: View {
 /// The login-item toggle, shared by Settings → General and the Welcome window
 /// so the register/unregister handling (and its failure re-sync) lives once.
 struct LaunchAtLoginToggle: View {
-    @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
+    private let loginItem: LoginItemService
+    @State private var launchAtLogin: Bool
 
-    var body: some View {
-        Toggle("Launch at login", isOn: self.$launchAtLogin)
-            .onChange(of: self.launchAtLogin) {
-                self.apply()
-            }
+    init(loginItem: LoginItemService = .shared) {
+        self.loginItem = loginItem
+        self._launchAtLogin = State(initialValue: loginItem.isEnabled)
     }
 
-    private func apply() {
-        do {
-            if self.launchAtLogin {
-                try SMAppService.mainApp.register()
-            } else {
-                try SMAppService.mainApp.unregister()
+    /// An ineligible build (Debug or running outside Applications) cannot
+    /// register itself, though turning an already-registered entry off stays
+    /// enabled so the user can clean it up.
+    private var canToggle: Bool {
+        self.loginItem.canRegister || self.launchAtLogin
+    }
+
+    var body: some View {
+        Toggle(isOn: self.$launchAtLogin) {
+            Text("Launch at login")
+            if let reason = self.loginItem.ineligibilityReason {
+                Text(reason)
             }
-        } catch {
-            // Re-sync the toggle with reality on failure.
-            self.launchAtLogin = SMAppService.mainApp.status == .enabled
+        }
+        .disabled(!self.canToggle)
+        .help(self.loginItem.ineligibilityReason ?? "")
+        .onChange(of: self.launchAtLogin) {
+            let applied = self.loginItem.setEnabled(self.launchAtLogin)
+            if applied != self.launchAtLogin {
+                self.launchAtLogin = applied
+            }
         }
     }
 }

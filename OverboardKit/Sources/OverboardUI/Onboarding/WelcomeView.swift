@@ -12,6 +12,7 @@ import SwiftUI
 /// no special path.
 public struct WelcomeView: View {
     private let permissions: PermissionService
+    private let loginItem: LoginItemService
     /// Injected so this module never reaches into the app target for
     /// `AppServices.openSettings(tab:)`.
     private let openShortcutSettings: () -> Void
@@ -22,11 +23,13 @@ public struct WelcomeView: View {
 
     public init(
         permissions: PermissionService = .shared,
+        loginItem: LoginItemService = .shared,
         openShortcutSettings: @escaping () -> Void,
         onDone: @escaping () -> Void,
         openPermissionSettings: (() -> Void)? = nil
     ) {
         self.permissions = permissions
+        self.loginItem = loginItem
         self.openShortcutSettings = openShortcutSettings
         self.onDone = onDone
         self.openPermissionSettings = openPermissionSettings
@@ -112,7 +115,7 @@ public struct WelcomeView: View {
                 CalendarPermissionRow(permissions: self.permissions)
                 Text("Optional — shows your next meeting in the launcher.")
                     .font(.caption).foregroundStyle(.secondary)
-                LaunchAtLoginToggle()
+                LaunchAtLoginToggle(loginItem: self.loginItem)
                 Text("No account and no analytics — your clipboard stays on this Mac.")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -210,6 +213,7 @@ private struct WelcomeShortcutRow: View {
     #Preview("Welcome") {
         WelcomeView(
             permissions: PermissionService(accessibility: .denied),
+            loginItem: LoginItemService(isEnabled: false),
             openShortcutSettings: {},
             onDone: {}
         )
