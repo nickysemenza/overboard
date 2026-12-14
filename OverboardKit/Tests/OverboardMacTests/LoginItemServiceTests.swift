@@ -79,11 +79,15 @@ struct LoginItemServiceTests {
             ineligibilityReason: nil,
             readEnabled: { enabled },
             performRegister: {
-                if shouldFail { throw FakeError.denied }
+                if shouldFail {
+                    throw FakeError.denied
+                }
                 enabled = true
             },
             performUnregister: {
-                if shouldFail { throw FakeError.denied }
+                if shouldFail {
+                    throw FakeError.denied
+                }
                 enabled = false
             }
         )
