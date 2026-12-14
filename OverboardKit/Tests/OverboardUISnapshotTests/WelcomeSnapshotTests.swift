@@ -13,6 +13,7 @@ struct WelcomeSnapshotTests {
         snapshotImage(
             WelcomeView(
                 permissions: PermissionService(accessibility: .denied),
+                loginItem: LoginItemService(isEnabled: false),
                 openShortcutSettings: {},
                 onDone: {}
             ),
