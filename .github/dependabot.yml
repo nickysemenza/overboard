@@ -1,4 +1,5 @@
 version: 2
+# Renovate handles routine version updates. These limits allow security updates.
 updates:
   # Actions pinned to commit SHAs (see .github/actions/build-signed/action.yml)
   # still need a bot to notice upstream releases and open the bump PR.
@@ -6,6 +7,7 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+    open-pull-requests-limit: 0
 
   # OverboardKit/Package.resolved. Dependabot's Swift updater builds against
   # Swift 6.2 since Dec 2025 (dependabot-core#13485).
@@ -13,3 +15,4 @@ updates:
     directory: "/OverboardKit"
     schedule:
       interval: weekly
+    open-pull-requests-limit: 0
