@@ -11,6 +11,8 @@ import OverboardCore
 /// silently stale index, which nothing would ever repair. So every path that
 /// moves an ID forward demands that nothing is dirty, no scan or refresh is in
 /// flight, no history replay is pending, and no earlier pass was aborted.
+/// Per-path permission/read failures are surfaced in `issues` without blocking
+/// progress, matching directory-listing failures.
 extension FileIndexService {
     /// Bump when the scanner's notion of what to index changes (noise rules,
     /// what counts as hidden, ...): saved progress then stops matching and every
@@ -99,9 +101,15 @@ extension FileIndexService {
     /// re-verifies that nothing became dirty in the meantime.
     func checkpointProgressIfIdle() {
         guard self.isIdleForCheckpoint else { return }
-        if let last = self.lastCheckpoint, Date().timeIntervalSince(last) < Self.checkpointInterval {
-            return
+        if let last = self.lastCheckpoint {
+            let elapsed = Date().timeIntervalSince(last)
+            if elapsed < Self.checkpointInterval {
+                self.scheduleDeferredIdleCheckpoint(delay: .seconds(Self.checkpointInterval - elapsed))
+                return
+            }
         }
+        self.idleCheckpointTask?.cancel()
+        self.idleCheckpointTask = nil
         self.lastCheckpoint = Date()
         let candidate = UInt64(FSEventsGetCurrentEventId())
         let generation = self.lifecycleGeneration
@@ -115,10 +123,36 @@ extension FileIndexService {
         }
     }
 
+    /// Schedules one deferred idle checkpoint when a burst finishes inside the
+    /// 60-second throttle window, so the WAL still truncates once the window
+    /// expires without polling.
+    private func scheduleDeferredIdleCheckpoint(delay: Duration) {
+        guard self.idleCheckpointTask == nil else { return }
+        let generation = self.lifecycleGeneration
+        self.idleCheckpointTask = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self, self.lifecycleGeneration == generation, !self.isStopped else { return }
+            self.idleCheckpointTask = nil
+            self.checkpointProgressIfIdle()
+        }
+    }
+
     private func completeCheckpoint(_ eventID: UInt64, generation: Int) {
         guard generation == self.lifecycleGeneration, !self.isStopped, self.isIdleForCheckpoint else { return }
         self.verifiedEventID = max(self.verifiedEventID, eventID)
-        self.persistVerifiedProgress()
+        let shouldAdvance = self.verifiedEventID > self.persistedEventID
+        let persistedID = self.verifiedEventID
+        if shouldAdvance {
+            self.persistedEventID = persistedID
+        }
+        guard let index else { return }
+        let configHash = self.activeConfigHash
+        Task {
+            if shouldAdvance {
+                try? await index.advanceScanStates(to: persistedID, configHash: configHash)
+            }
+            try? await index.checkpointIfNeededWhenIdle()
+        }
     }
 
     /// Called as the service stops: persists the last verified ID if the index
@@ -170,5 +204,67 @@ extension FileIndexService {
         self.issues += failures
         self.fileCount = fileCount
         self.onChange()
+    }
+
+    /// The full-index pass driven by `rebuild()`: opens/prepares the index,
+    /// starts watching, then scans each root in turn.
+    func runScan(roots: [URL], exclusions: [String], clear: Bool) async throws {
+        self.isIndexing = true
+        if self.index == nil {
+            let directory = try OverboardDatabase.defaultDirectory()
+            self.index = try FileNameIndex(url: directory.appendingPathComponent("filenames.sqlite"))
+        }
+        guard let index = self.index else { return }
+        // Runs before any scan or mutation touches `file_entry` so an older
+        // index whose `file_fts` still holds noise postings is rebuilt cleanly
+        // before the new `isNoise = 0` delete/update triggers run.
+        _ = try await index.compactIfNeeded()
+        try Task.checkCancellation()
+        if clear {
+            try await index.reset()
+        }
+        try await index.retainRoots(roots.map(\.path))
+        guard !Task.isCancelled else { return }
+        // A root whose saved progress is still valid skips its scan; the stream
+        // replays what changed since the oldest of those IDs instead. `clear`
+        // already dropped every saved state with the entries.
+        let configHash = Self.configHash(roots: roots, exclusions: exclusions)
+        self.activeConfigHash = configHash
+        let resumed = try await Self.resumePoints(
+            roots: roots, states: index.scanStates(), configHash: configHash
+        )
+        try Task.checkCancellation()
+        self.watch(roots, since: resumed.values.min())
+        // Home is watched through its visible child folders plus a vnode
+        // watcher that only sees changes after launch, so a resumed home root
+        // needs a shallow children reconcile to catch top-level files and
+        // folders added, removed, or renamed while Overboard wasn't running.
+        if resumed[self.watchedHome] != nil {
+            self.enqueueChange(self.watchedHome, scope: .children)
+        }
+        let initialCount = try await index.count()
+        try Task.checkCancellation()
+        self.fileCount = initialCount
+        var scannedAny = false
+        for root in roots where resumed[root.path] == nil {
+            scannedAny = true
+            try await self.scanRoot(root, exclusions: exclusions, configHash: configHash, index: index)
+            guard !Task.isCancelled else { return }
+        }
+        // Reclaim freelist bloat if a version-bumped rescan just deleted a
+        // large number of entries (such as newly recognized opaque packages).
+        let compacted = try await index.compactIfNeeded()
+        if scannedAny, !compacted {
+            try await index.checkpointAndReleaseMemory()
+        }
+        try Task.checkCancellation()
+        self.isIndexing = false
+        self.status = Self.statusMessage(fileCount: self.fileCount, hasIssues: !self.issues.isEmpty)
+        self.startLastOpenedSync(index: index)
+        self.onChange()
+        self.signalReconcile()
+        if !self.dirtyPaths.isEmpty {
+            self.scheduleFollowUpRefresh(delay: .seconds(3))
+        }
     }
 }

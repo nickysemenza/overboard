@@ -4,11 +4,7 @@ import GRDB
 public extension FileNameIndex {
     /// Drops a former directory's children while preserving its own record.
     func removeDescendants(under path: String) async throws {
-        let path = path.precomposedStringWithCanonicalMapping
-        try await self.database.write { db in
-            try db.execute(sql: "DELETE FROM file_entry WHERE path >= ? AND path < ?",
-                           arguments: [path + "/", path + "0"])
-        }
+        try await self.applyChanges(removeDescendantsOf: [path])
     }
 
     /// The previous immediate children for a shallow filesystem reconcile.

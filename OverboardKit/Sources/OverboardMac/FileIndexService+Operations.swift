@@ -9,6 +9,13 @@ nonisolated struct FileIndexScanRequest: Sendable {
     var roots: [URL]
 }
 
+nonisolated struct FileIndexBatchRefreshRequest: Sendable {
+    var changes: [FileIndexChange]
+    var roots: [URL]
+    var exclusions: [String]
+    var index: FileNameIndex
+}
+
 nonisolated struct FileIndexOperations: Sendable {
     var search: @Sendable (FileNameIndex, String, LauncherSearchContext) async throws -> [LauncherResult] = {
         try await $0.search($1, context: $2)
@@ -24,11 +31,46 @@ nonisolated struct FileIndexOperations: Sendable {
         )
     }
 
-    var refresh: @Sendable (FileIndexRefreshRequest) async throws -> [String] = { request in
-        try await FileMetadataScanner.refresh(
-            request.path, roots: request.roots, exclusions: request.exclusions, index: request.index,
-            scope: request.scope
+    var refresh: (@Sendable (FileIndexRefreshRequest) async throws -> [String])?
+
+    var refreshBatch: @Sendable (FileIndexBatchRefreshRequest) async throws -> [String] = { request in
+        try await FileMetadataScanner.refreshBatch(
+            request.changes,
+            roots: request.roots,
+            exclusions: request.exclusions,
+            index: request.index
         )
+    }
+
+    init(
+        search: (@Sendable (FileNameIndex, String, LauncherSearchContext) async throws -> [LauncherResult])? = nil,
+        scan: (@Sendable (FileIndexScanRequest) async throws -> [String])? = nil,
+        refresh: (@Sendable (FileIndexRefreshRequest) async throws -> [String])? = nil
+    ) {
+        if let search {
+            self.search = search
+        }
+        if let scan {
+            self.scan = scan
+        }
+        self.refresh = refresh
+        if let refresh {
+            self.refreshBatch = { request in
+                var failures: [String] = []
+                for change in request.changes {
+                    try Task.checkCancellation()
+                    let issues = try await refresh(FileIndexRefreshRequest(
+                        path: change.path,
+                        roots: request.roots,
+                        exclusions: request.exclusions,
+                        index: request.index,
+                        scope: change.scope
+                    ))
+                    failures += issues
+                }
+                return failures
+            }
+        }
     }
 }
 

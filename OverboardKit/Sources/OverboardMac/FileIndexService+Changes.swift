@@ -7,10 +7,15 @@ nonisolated struct FileIndexChange: Sendable {
 }
 
 extension FileIndexService {
+    /// Maximum changes drained in one refresh pass. Matches the queue's
+    /// compaction cap so an ordinary burst up to 512 paths lands in one
+    /// batched SQLite transaction instead of 16 staggered passes.
+    nonisolated static let maxChangesPerPass = 512
+
     func consumeDirtyChanges() -> [FileIndexChange] {
         let paths = self.dirtyPaths.sorted {
             self.dirtyOrder[$0, default: 0] < self.dirtyOrder[$1, default: 0]
-        }.prefix(32)
+        }.prefix(Self.maxChangesPerPass)
         return paths.map { path in
             let scope = self.dirtyScopes.removeValue(forKey: path) ?? .entry
             self.dirtyPaths.remove(path)

@@ -17,138 +17,183 @@ public actor FileNameIndex {
     /// instant/secondary-pass intervals (`LauncherViewModel`); zero-cost when
     /// no tracing session is attached.
     let searchSignposter = OSSignposter(subsystem: "com.nickysemenza.overboard", category: "Search")
+    /// Deletion-reconciliation sets for in-flight scans, keyed by `scanID`.
+    /// Stored in `mmap`-backed arenas rather than SQLite's `temp` DB so an
+    /// unchanged rescan writes zero bytes to disk and returns 100% of its peak
+    /// pages to the OS as soon as the scan completes or is discarded.
+    private var activeScans: [String: SeenPathSet] = [:]
+    /// Whether persistent `file_entry` / `file_fts` mutations have landed since
+    /// the last WAL truncation, so idle checkpoints skip untouched WALs.
+    var hasUncheckpointedWrites = false
+
+    static let writeBatchSize = 2000
 
     public init(url: URL? = nil) throws {
         self.database = try Self.makeDatabase(url: url)
         try Self.createSchema(in: self.database)
     }
 
-    /// Starts one full-root or incremental scan. Seen paths live only on this
-    /// SQLite connection: they are deletion-reconciliation state, not index
-    /// data, and must never turn an unchanged rescan into persistent writes.
+    /// Starts one full-root or incremental scan. Seen paths live only in this
+    /// actor's `mmap`-backed set: they are deletion-reconciliation state, not
+    /// index data, and never turn an unchanged rescan into disk writes.
     public func beginScan(_ scanID: String) async throws {
         try Task.checkCancellation()
-        try await self.database.write { db in
-            try db.execute(sql: "DELETE FROM temp.file_scan_seen WHERE scanID = ?", arguments: [scanID])
-        }
+        self.activeScans[scanID] = SeenPathSet()
     }
 
-    /// One transaction for the whole batch — the FSEvents refresh path feeds
-    /// this in chunks and a per-row transaction would fsync each one. When a
-    /// scan ID is supplied, paths are also recorded in the temporary seen set.
+    /// One transaction per chunk — the FSEvents refresh path and scans feed
+    /// this in batches so SQLite and FTS5 amortize page and segment writes.
+    /// When a scan ID is supplied, paths are also recorded in the scan's seen set.
     public func upsert(_ files: [IndexedFile], seenIn scanID: String? = nil) async throws {
-        for offset in stride(from: 0, to: files.count, by: 400) {
+        guard !files.isEmpty else { return }
+        if let scanID {
+            let seen = self.activeScans[scanID] ?? {
+                let created = SeenPathSet()
+                self.activeScans[scanID] = created
+                return created
+            }()
+            for file in files {
+                seen.insert(file.path)
+            }
+        }
+        for offset in stride(from: 0, to: files.count, by: Self.writeBatchSize) {
             try Task.checkCancellation()
-            try await self.writeBatch(Array(files[offset ..< min(offset + 400, files.count)]), seenIn: scanID)
+            let slice = Array(files[offset ..< min(offset + Self.writeBatchSize, files.count)])
+            let didMutate = try await self.writeBatch(slice)
+            if didMutate {
+                self.hasUncheckpointedWrites = true
+            }
         }
     }
 
-    private func writeBatch(_ files: [IndexedFile], seenIn scanID: String?) async throws {
-        try await self.database.write { db in
-            let seen = try db.cachedStatement(
-                sql: "INSERT OR IGNORE INTO temp.file_scan_seen (scanID, path) VALUES (?, ?)"
+    /// Applies mixed incremental mutations (descendant cleanups, subtree
+    /// removals, and upserts) in one SQLite write transaction per chunk.
+    /// Batching an FSEvents refresh pass here avoids per-file WAL/FTS5 write
+    /// amplification (50–90 KB/file down to 1–3 KB/file).
+    public func applyChanges(
+        upserts: [IndexedFile] = [],
+        removeSubtrees: [String] = [],
+        removeDescendantsOf: [String] = []
+    ) async throws {
+        guard !upserts.isEmpty || !removeSubtrees.isEmpty || !removeDescendantsOf.isEmpty else { return }
+        let normalizedDescendants = removeDescendantsOf.map(\.precomposedStringWithCanonicalMapping)
+        let normalizedSubtrees = removeSubtrees.map(\.precomposedStringWithCanonicalMapping)
+        let total = normalizedDescendants.count + normalizedSubtrees.count + upserts.count
+        if total <= Self.writeBatchSize {
+            try Task.checkCancellation()
+            let didMutate = try await self.writeChanges(
+                upserts: upserts,
+                removeSubtrees: normalizedSubtrees,
+                removeDescendantsOf: normalizedDescendants
             )
-            let upsert = try db.cachedStatement(sql: """
-            INSERT INTO file_entry (
-                path, name, foldedName, foldedPath, root, generation,
-                modifiedAt, availability, isDirectory, location, isNoise
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(path) DO UPDATE SET
-                name = excluded.name,
-                foldedName = excluded.foldedName,
-                foldedPath = excluded.foldedPath,
-                root = excluded.root,
-                generation = excluded.generation,
-                modifiedAt = excluded.modifiedAt,
-                availability = excluded.availability,
-                isDirectory = excluded.isDirectory,
-                location = excluded.location,
-                isNoise = excluded.isNoise
-            WHERE file_entry.name IS NOT excluded.name
-               OR file_entry.foldedName IS NOT excluded.foldedName
-               OR file_entry.foldedPath IS NOT excluded.foldedPath
-               OR file_entry.root IS NOT excluded.root
-               OR file_entry.modifiedAt IS NOT excluded.modifiedAt
-               OR file_entry.availability IS NOT excluded.availability
-               OR file_entry.isDirectory IS NOT excluded.isDirectory
-               OR file_entry.location IS NOT excluded.location
-               OR file_entry.isNoise IS NOT excluded.isNoise
-            """)
-            for file in files {
-                if let scanID {
-                    try seen.execute(arguments: [scanID, file.path])
-                }
-                try upsert.execute(arguments: [
-                    file.path, file.name, file.foldedName, file.foldedPath,
-                    file.root, file.generation, file.modifiedAt,
-                    file.availability.rawValue, file.isDirectory, file.location, file.isNoise,
-                ])
+            if didMutate {
+                self.hasUncheckpointedWrites = true
             }
+            return
+        }
+        for offset in stride(from: 0, to: normalizedDescendants.count, by: Self.writeBatchSize) {
+            try Task.checkCancellation()
+            let end = min(offset + Self.writeBatchSize, normalizedDescendants.count)
+            let slice = Array(normalizedDescendants[offset ..< end])
+            if try await self.writeChanges(upserts: [], removeSubtrees: [], removeDescendantsOf: slice) {
+                self.hasUncheckpointedWrites = true
+            }
+        }
+        for offset in stride(from: 0, to: normalizedSubtrees.count, by: Self.writeBatchSize) {
+            try Task.checkCancellation()
+            let end = min(offset + Self.writeBatchSize, normalizedSubtrees.count)
+            let slice = Array(normalizedSubtrees[offset ..< end])
+            if try await self.writeChanges(upserts: [], removeSubtrees: slice, removeDescendantsOf: []) {
+                self.hasUncheckpointedWrites = true
+            }
+        }
+        for offset in stride(from: 0, to: upserts.count, by: Self.writeBatchSize) {
+            try Task.checkCancellation()
+            let end = min(offset + Self.writeBatchSize, upserts.count)
+            if try await self.writeBatch(Array(upserts[offset ..< end])) {
+                self.hasUncheckpointedWrites = true
+            }
+        }
+    }
+
+    private func writeBatch(_ files: [IndexedFile]) async throws -> Bool {
+        try await self.writeChanges(upserts: files, removeSubtrees: [], removeDescendantsOf: [])
+    }
+
+    private func writeChanges(
+        upserts: [IndexedFile],
+        removeSubtrees: [String],
+        removeDescendantsOf: [String]
+    ) async throws -> Bool {
+        try await self.database.write { db in
+            let before = db.totalChangesCount
+            try Self.deleteDescendants(of: removeDescendantsOf, in: db)
+            try Self.deleteSubtrees(removeSubtrees, in: db)
+            try Self.upsertRows(upserts, in: db)
+            return db.totalChangesCount != before
         }
     }
 
     /// Deletes entries absent from a successful scan and then releases its
-    /// temporary path set. The generation column remains for on-disk schema
-    /// compatibility, but deletion no longer requires rewriting it on every
-    /// unchanged row.
+    /// seen-path arena. The generation column remains for on-disk schema
+    /// compatibility, but deletion no longer requires rewriting unchanged rows
+    /// or spilling temp tables to disk.
     public func finishScan(root: String, generation: String, under path: String? = nil) async throws {
         try Task.checkCancellation()
         let root = root.precomposedStringWithCanonicalMapping
         let path = path?.precomposedStringWithCanonicalMapping
-        try await self.database.write { db in
-            if let path {
+        let seen = self.activeScans.removeValue(forKey: generation)
+        defer { seen?.release() }
+        if seen?.isIncomplete == true {
+            try await self.releaseMemory()
+            return
+        }
+        seen?.prepareForLookup()
+
+        let deletedAny = try await self.database.write { db -> Bool in
+            let cursor = if let path {
                 // Seek the subtree's range on the path key ('0' sorts right
                 // after '/'). `+root` keeps SQLite off the root index, which
                 // would visit every row of a large root (all of ~) per refresh.
-                try db.execute(
+                try String.fetchCursor(
+                    db,
                     sql: """
-                    DELETE FROM file_entry WHERE +root = ?
+                    SELECT path FROM file_entry WHERE +root = ?
                     AND (path = ? OR (path >= ? AND path < ?))
-                    AND NOT EXISTS (
-                        SELECT 1 FROM temp.file_scan_seen
-                        WHERE scanID = ? AND file_scan_seen.path = file_entry.path
-                    )
                     """,
-                    arguments: [root, path, path + "/", path + "0", generation]
+                    arguments: [root, path, path + "/", path + "0"]
                 )
             } else {
-                try db.execute(
-                    sql: """
-                    DELETE FROM file_entry WHERE root = ? AND NOT EXISTS (
-                        SELECT 1 FROM temp.file_scan_seen
-                        WHERE scanID = ? AND file_scan_seen.path = file_entry.path
-                    )
-                    """,
-                    arguments: [root, generation]
+                try String.fetchCursor(
+                    db,
+                    sql: "SELECT path FROM file_entry WHERE root = ?",
+                    arguments: [root]
                 )
             }
-            try db.execute(
-                sql: "DELETE FROM temp.file_scan_seen WHERE scanID = ?",
-                arguments: [generation]
-            )
+            var stalePaths: [String] = []
+            while let existing = try cursor.next() {
+                if seen?.contains(existing) != true {
+                    stalePaths.append(existing)
+                }
+            }
+            guard !stalePaths.isEmpty else { return false }
+            let delete = try db.cachedStatement(sql: "DELETE FROM file_entry WHERE path = ?")
+            for stale in stalePaths {
+                try delete.execute(arguments: [stale])
+            }
+            return true
         }
-        try await self.shrinkMemory()
+        if deletedAny {
+            self.hasUncheckpointedWrites = true
+        }
+        try await self.releaseMemory()
     }
 
-    /// Abandons only the temporary seen set. Persistent entries already read
+    /// Abandons only the in-memory seen set. Persistent entries already read
     /// during a partial scan remain valid, and no deletion reconciliation runs.
     public func discardScan(_ scanID: String) async throws {
-        try await self.database.write { db in
-            try db.execute(sql: "DELETE FROM temp.file_scan_seen WHERE scanID = ?", arguments: [scanID])
-        }
-        try await self.shrinkMemory()
-    }
-
-    /// Hands idle page-cache and statement-cache memory back to the OS after
-    /// bulk work, and closes idle WAL reader connections. Runs outside the
-    /// write's transaction, once its pages are clean.
-    private func shrinkMemory() async throws {
-        try await self.database.writeWithoutTransaction { db in
-            _ = try? db.execute(sql: "PRAGMA wal_checkpoint(TRUNCATE)")
-            try db.execute(sql: "PRAGMA shrink_memory")
-            db.releaseMemory()
-        }
-        (self.database as? DatabasePool)?.releaseMemoryEventually()
+        self.activeScans.removeValue(forKey: scanID)?.release()
+        try await self.releaseMemory()
     }
 
     /// Replaces every file's last-opened date with Spotlight's latest answer.
@@ -158,7 +203,8 @@ public actor FileNameIndex {
     /// identical data, and a blanket NULL-then-rewrite dirtied every row.
     public func setLastOpened(_ dates: [String: Date]) async throws {
         try Task.checkCancellation()
-        try await self.database.write { db in
+        let didMutate = try await self.database.write { db -> Bool in
+            let before = db.totalChangesCount
             var current: [String: Date] = [:]
             let rows = try Row.fetchCursor(
                 db, sql: "SELECT path, lastOpenedAt FROM file_entry WHERE lastOpenedAt IS NOT NULL"
@@ -177,13 +223,21 @@ public actor FileNameIndex {
                 }
                 try db.execute(sql: "UPDATE file_entry SET lastOpenedAt = ? WHERE path = ?", arguments: [date, path])
             }
+            return db.totalChangesCount != before
         }
-        try await self.shrinkMemory()
+        if didMutate {
+            self.hasUncheckpointedWrites = true
+            try await self.releaseMemory()
+        }
     }
 
     /// Drops all entries and the scan history that vouched for them.
     public func reset() async throws {
         try Task.checkCancellation()
+        for seen in self.activeScans.values {
+            seen.release()
+        }
+        self.activeScans.removeAll()
         try await self.database.write { db in
             try db.execute(sql: "DELETE FROM file_entry")
             // Wipe any postings left behind by an uncompacted older schema
@@ -191,12 +245,13 @@ public actor FileNameIndex {
             try db.execute(sql: "INSERT INTO file_fts(file_fts) VALUES('delete-all')")
             try db.execute(sql: "DELETE FROM scan_state")
         }
-        try await self.shrinkMemory()
+        try await self.checkpointAndReleaseMemory()
     }
 
     public func retainRoots(_ roots: [String]) async throws {
         try Task.checkCancellation()
-        try await self.database.write { db in
+        let didMutate = try await self.database.write { db -> Bool in
+            let before = db.totalChangesCount
             let slots = Array(repeating: "?", count: roots.count).joined(separator: ",")
             try db.execute(
                 sql: "DELETE FROM file_entry WHERE root NOT IN (\(slots))",
@@ -206,6 +261,10 @@ public actor FileNameIndex {
                 sql: "DELETE FROM scan_state WHERE root NOT IN (\(slots))",
                 arguments: StatementArguments(roots.map(\.precomposedStringWithCanonicalMapping))
             )
+            return db.totalChangesCount != before
+        }
+        if didMutate {
+            self.hasUncheckpointedWrites = true
         }
     }
 
@@ -214,60 +273,65 @@ public actor FileNameIndex {
     }
 
     public func remove(under path: String) async throws {
-        try Task.checkCancellation()
-        let path = path.precomposedStringWithCanonicalMapping
-        try await self.database.write { db in
-            try db.execute(sql: "DELETE FROM file_entry WHERE path = ? OR (path >= ? AND path < ?)",
-                           arguments: [path, path + "/", path + "0"])
-        }
+        try await self.applyChanges(removeSubtrees: [path])
     }
 }
 
-// MARK: - Maintenance
-
-extension FileNameIndex {
-    /// Stamped into `PRAGMA user_version`. Bumping it makes every existing
-    /// index run `compactIfNeeded()` once more on its next open; a freshly
-    /// created index is stamped immediately since it has nothing to reclaim.
-    ///
-    /// - 1: compacted FTS segments bloated by scans that rewrote every row.
-    /// - 2: rebuilt `file_fts` without noise rows (see `migrateTriggers`).
-    static let maintenanceVersion = 2
-
-    /// One-shot maintenance for an index written by an older build. Refills
-    /// `file_fts` from the clean rows only — the triggers now keep noise out,
-    /// but an older index still holds every noise row's trigrams. FTS5's own
-    /// `'rebuild'` can't be used: on an external-content table it re-reads
-    /// every `file_entry` row, noise included. The refill also drops deleted
-    /// postings that older scans left behind by rewriting every row (FTS5
-    /// keeps those until a merge, which is why `VACUUM` alone reclaims
-    /// nothing); `'optimize'` then merges the fresh segments into one.
-    /// Stamps `user_version` so it never runs twice; returns whether it ran.
-    /// Run before any scan holds the connection.
-    public func compactIfNeeded() async throws -> Bool {
-        // VACUUM can't run inside a transaction, hence `writeWithoutTransaction`.
-        let compacted = try await self.database.writeWithoutTransaction { db in
-            let version = try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
-            let pageCount = try Int.fetchOne(db, sql: "PRAGMA page_count") ?? 0
-            let freelistCount = try Int.fetchOne(db, sql: "PRAGMA freelist_count") ?? 0
-            let bloated = pageCount >= 1000 && freelistCount * 10 >= pageCount
-            guard version < Self.maintenanceVersion || bloated else { return false }
-            try db.inTransaction {
-                try db.execute(sql: "INSERT INTO file_fts(file_fts) VALUES('delete-all')")
-                try db.execute(sql: """
-                INSERT INTO file_fts(rowid, foldedName, foldedPath)
-                SELECT rowid, foldedName, foldedPath FROM file_entry WHERE isNoise = 0
-                """)
-                try db.execute(sql: "INSERT INTO file_fts(file_fts) VALUES('optimize')")
-                return .commit
-            }
-            try db.execute(sql: "VACUUM")
-            try db.execute(sql: "PRAGMA user_version = \(Self.maintenanceVersion)")
-            return true
+private extension FileNameIndex {
+    static func deleteDescendants(of paths: [String], in db: Database) throws {
+        guard !paths.isEmpty else { return }
+        let statement = try db.cachedStatement(
+            sql: "DELETE FROM file_entry WHERE path >= ? AND path < ?"
+        )
+        for path in paths {
+            try statement.execute(arguments: [path + "/", path + "0"])
         }
-        if compacted {
-            try await self.shrinkMemory()
+    }
+
+    static func deleteSubtrees(_ paths: [String], in db: Database) throws {
+        guard !paths.isEmpty else { return }
+        let statement = try db.cachedStatement(
+            sql: "DELETE FROM file_entry WHERE path = ? OR (path >= ? AND path < ?)"
+        )
+        for path in paths {
+            try statement.execute(arguments: [path, path + "/", path + "0"])
         }
-        return compacted
+    }
+
+    static func upsertRows(_ files: [IndexedFile], in db: Database) throws {
+        guard !files.isEmpty else { return }
+        let upsert = try db.cachedStatement(sql: """
+        INSERT INTO file_entry (
+            path, name, foldedName, foldedPath, root, generation,
+            modifiedAt, availability, isDirectory, location, isNoise
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(path) DO UPDATE SET
+            name = excluded.name,
+            foldedName = excluded.foldedName,
+            foldedPath = excluded.foldedPath,
+            root = excluded.root,
+            generation = excluded.generation,
+            modifiedAt = excluded.modifiedAt,
+            availability = excluded.availability,
+            isDirectory = excluded.isDirectory,
+            location = excluded.location,
+            isNoise = excluded.isNoise
+        WHERE file_entry.name IS NOT excluded.name
+           OR file_entry.foldedName IS NOT excluded.foldedName
+           OR file_entry.foldedPath IS NOT excluded.foldedPath
+           OR file_entry.root IS NOT excluded.root
+           OR file_entry.modifiedAt IS NOT excluded.modifiedAt
+           OR file_entry.availability IS NOT excluded.availability
+           OR file_entry.isDirectory IS NOT excluded.isDirectory
+           OR file_entry.location IS NOT excluded.location
+           OR file_entry.isNoise IS NOT excluded.isNoise
+        """)
+        for file in files {
+            try upsert.execute(arguments: [
+                file.path, file.name, file.foldedName, file.foldedPath,
+                file.root, file.generation, file.modifiedAt,
+                file.availability.rawValue, file.isDirectory, file.location, file.isNoise,
+            ])
+        }
     }
 }

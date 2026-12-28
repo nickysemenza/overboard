@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import OverboardCore
 @testable import OverboardMac
@@ -86,5 +87,119 @@ struct FileIndexIncrementalTests {
         try FileManager.default.removeItem(at: moved)
         _ = try await FileMetadataScanner.refresh(root, roots: [root], exclusions: [], index: index, scope: .children)
         #expect(try await index.search("nested").isEmpty)
+    }
+
+    @Test func refreshBatchAppliesMixedEntryAndChildrenChangesConsistently() async throws {
+        let root = try self.fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folderA = root.appendingPathComponent("alpha", isDirectory: true)
+        let folderB = root.appendingPathComponent("beta", isDirectory: true)
+        try FileManager.default.createDirectory(at: folderA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: folderB, withIntermediateDirectories: true)
+        for offset in 0 ..< 20 {
+            try Data().write(to: folderA.appendingPathComponent("entry-\(offset).txt"))
+            try Data().write(to: folderB.appendingPathComponent("child-\(offset).txt"))
+        }
+        let index = try FileNameIndex()
+        _ = try await FileMetadataScanner.scan(root: root, exclusions: [], generation: "initial", index: index)
+        #expect(try await index.count() == 42)
+
+        // Delete half of alpha via .entry, add new files via .entry, and delete
+        // all of beta's files via .children in one batch.
+        var changes: [FileIndexChange] = []
+        for offset in 0 ..< 10 {
+            let dead = folderA.appendingPathComponent("entry-\(offset).txt")
+            try FileManager.default.removeItem(at: dead)
+            changes.append(FileIndexChange(path: dead, scope: .entry))
+        }
+        for offset in 0 ..< 5 {
+            let fresh = folderA.appendingPathComponent("fresh-\(offset).txt")
+            try Data().write(to: fresh)
+            changes.append(FileIndexChange(path: fresh, scope: .entry))
+        }
+        for offset in 0 ..< 20 {
+            try FileManager.default.removeItem(at: folderB.appendingPathComponent("child-\(offset).txt"))
+        }
+        changes.append(FileIndexChange(path: folderB, scope: .children))
+
+        let issues = try await FileMetadataScanner.refreshBatch(
+            changes, roots: [root], exclusions: [], index: index
+        )
+        #expect(issues.isEmpty)
+        #expect(try await index.count() == 17)
+        let deadID = "file:" + folderA.appendingPathComponent("entry-0.txt").path
+        let keptID = "file:" + folderA.appendingPathComponent("entry-15.txt").path
+        let freshID = "file:" + folderA.appendingPathComponent("fresh-4.txt").path
+        let deletedChildID = "file:" + folderB.appendingPathComponent("child-10.txt").path
+        #expect(try await !index.search("entry-0.txt").map(\.id).contains(deadID))
+        #expect(try await index.search("entry-15.txt").map(\.id).contains(keptID))
+        #expect(try await index.search("fresh-4.txt").map(\.id).contains(freshID))
+        #expect(try await !index.search("child-10.txt").map(\.id).contains(deletedChildID))
+    }
+
+    @Test func refreshBatchPreservesGoodChangesWhenOnePathIsUnreadable() async throws {
+        let root = try self.fixture()
+        let locked = root.appendingPathComponent("locked", isDirectory: true)
+        try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true)
+        let secret = locked.appendingPathComponent("denied.txt")
+        try Data().write(to: secret)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: locked.path)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let index = try FileNameIndex()
+        _ = try await FileMetadataScanner.scan(root: root, exclusions: [], generation: "initial", index: index)
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: locked.path)
+
+        var changes: [FileIndexChange] = []
+        for offset in 0 ..< 25 {
+            let file = root.appendingPathComponent("good-\(offset).txt")
+            try Data().write(to: file)
+            changes.append(FileIndexChange(path: file, scope: .entry))
+        }
+        changes.append(FileIndexChange(path: secret, scope: .entry))
+
+        let issues = try await FileMetadataScanner.refreshBatch(
+            changes, roots: [root], exclusions: [], index: index
+        )
+        #expect(issues.count == 1)
+        #expect(try await index.search("good-24.txt").map(\.id).contains(
+            "file:" + root.appendingPathComponent("good-24.txt").path
+        ))
+        // Unreadable existing row stays intact rather than being deleted.
+        #expect(try await index.search("denied.txt").map(\.id).contains("file:" + secret.path))
+    }
+
+    @Test func refreshBatchDoesNotResurrectChildUpsertRemovedByLaterChildrenRefresh() async throws {
+        let root = try self.fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let parent = root.appendingPathComponent("dir", isDirectory: true)
+        let hidden = parent.appendingPathComponent("branch", isDirectory: true)
+        let deep = hidden.appendingPathComponent("nested", isDirectory: true)
+        try FileManager.default.createDirectory(at: deep, withIntermediateDirectories: true)
+        let leaf = deep.appendingPathComponent("ephemeral.txt")
+        try Data("v1".utf8).write(to: leaf)
+
+        let index = try FileNameIndex()
+        _ = try await FileMetadataScanner.scan(root: root, exclusions: [], generation: "initial", index: index)
+        #expect(try await index.search("ephemeral.txt").count == 1)
+
+        // Modify the deep file, then hide its ancestor folder so `parent`'s
+        // `.children` refresh removes `hidden` after `leaf` was buffered.
+        try Data("v2".utf8).write(to: leaf)
+        #expect(chflags(hidden.path, UInt32(UF_HIDDEN)) == 0)
+
+        let issues = try await FileMetadataScanner.refreshBatch(
+            [
+                FileIndexChange(path: leaf, scope: .entry),
+                FileIndexChange(path: parent, scope: .children),
+            ],
+            roots: [root],
+            exclusions: [],
+            index: index
+        )
+        #expect(issues.isEmpty)
+        #expect(try await index.search("ephemeral.txt").isEmpty)
+        #expect(try await index.search("branch").isEmpty)
     }
 }
