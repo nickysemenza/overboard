@@ -3,12 +3,32 @@ import OverboardCore
 @testable import OverboardMac
 import Testing
 
-@Suite(.timeLimit(.minutes(1)))
+@Suite(.serialized, .timeLimit(.minutes(1)))
 struct FileIndexRefreshEdgeCaseTests {
     private func fixture() throws -> URL {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         return FileMetadataScanner.canonicalURL(root)
+    }
+
+    /// Runs bulk fixture file creation off Swift's cooperative thread pool so
+    /// parallel timing-sensitive tests aren't starved on small CI runners.
+    private func createEmptyFiles(count: Int, prefix: String, in directory: URL) async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                for offset in 0 ..< count {
+                    let path = directory.appendingPathComponent("\(prefix)-\(offset).txt").path
+                    FileManager.default.createFile(atPath: path, contents: nil)
+                }
+                continuation.resume()
+            }
+        }
+    }
+
+    private func removeInBackground(_ url: URL) {
+        DispatchQueue.global(qos: .utility).async {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     @Test func outerSubtreeWalkPreservesPendingNestedRootUpserts() async throws {
@@ -168,10 +188,8 @@ struct FileIndexRefreshEdgeCaseTests {
         let root = try self.fixture()
         let big = root.appendingPathComponent("big", isDirectory: true)
         try FileManager.default.createDirectory(at: big, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        for offset in 0 ..< 2005 {
-            FileManager.default.createFile(atPath: big.appendingPathComponent("f-\(offset).txt").path, contents: nil)
-        }
+        defer { self.removeInBackground(root) }
+        await self.createEmptyFiles(count: 2005, prefix: "f", in: big)
         let dbDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dbDir) }
@@ -206,10 +224,8 @@ struct FileIndexRefreshEdgeCaseTests {
 
     @Test func cancellationDuringRootSubtreeScanClearsScanState() async throws {
         let root = try self.fixture()
-        defer { try? FileManager.default.removeItem(at: root) }
-        for offset in 0 ..< 2500 {
-            FileManager.default.createFile(atPath: root.appendingPathComponent("r-\(offset).txt").path, contents: nil)
-        }
+        defer { self.removeInBackground(root) }
+        await self.createEmptyFiles(count: 2500, prefix: "r", in: root)
         let dbDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dbDir) }
