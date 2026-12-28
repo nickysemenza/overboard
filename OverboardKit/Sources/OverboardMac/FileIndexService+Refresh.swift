@@ -4,7 +4,8 @@ import OverboardCore
 nonisolated extension FileMetadataScanner {
     /// Processes a batch of dirty changes while sharing one path policy,
     /// package classifier, per-root noise tracker, and SQLite write buffer so
-    /// burst refreshes land in batched transactions instead of one per file.
+    /// burst refreshes — including sibling `.subtree` creations — land in
+    /// batched transactions instead of one per file or directory.
     static func refreshBatch(
         _ changes: [FileIndexChange],
         roots: [URL],
@@ -21,14 +22,25 @@ nonisolated extension FileMetadataScanner {
             index: index
         )
         let buffer = RefreshMutationBuffer()
-        for change in changes {
+        do {
+            for change in changes {
+                try Task.checkCancellation()
+                try await self.refreshOne(change, context: context, buffer: buffer)
+                try await buffer.flushIfFull(to: index)
+            }
             try Task.checkCancellation()
-            try await self.refreshOne(change, context: context, buffer: buffer)
-            try await buffer.flushIfFull(to: index)
+            try await buffer.flush(to: index)
+            if buffer.usesBatchScan {
+                try? await index.discardScan(buffer.batchScanID)
+            }
+            return buffer.failures
+        } catch {
+            await buffer.invalidateIncompleteState(in: index)
+            if buffer.usesBatchScan {
+                try? await index.discardScan(buffer.batchScanID)
+            }
+            throw error
         }
-        try Task.checkCancellation()
-        try await buffer.flush(to: index)
-        return buffer.failures
     }
 
     private static func refreshOne(
@@ -48,25 +60,76 @@ nonisolated extension FileMetadataScanner {
             metadata = try self.statOrNil(url.path)
         } catch let error as BulkDirectoryError {
             // Preserve existing metadata and keep processing the rest of the
-            // batch when one path is unreadable (e.g. EACCES).
-            buffer.recordFailure("\(url.path): \(error.message)")
+            // batch when one path is unreadable (e.g. EACCES). Resolve the
+            // canonical prefix too so case-different spellings still invalidate
+            // the actual nested root's saved progress.
+            buffer.recordFailure("\(url.path): \(error.message)", root: root.path)
+            if let canonicalOwner = context.policy.owner(of: Self.canonicalURL(url)),
+               canonicalOwner.path != root.path
+            {
+                buffer.recordFailure("\(url.path): \(error.message)", root: canonicalOwner.path)
+            }
             return
         }
         guard let metadata, !metadata.isSymbolicLink else {
             buffer.recordSubtreeRemoval(url.path)
             return
         }
-        let isPackage = self.isPackage(metadata, classifier: context.classifier)
-        if metadata.isDirectory, !isPackage {
+        guard let target = try self.resolveCanonicalTarget(
+            url: url, root: root, metadata: metadata, context: context, buffer: buffer
+        ) else { return }
+        let isPackage = self.isPackage(target.metadata, classifier: context.classifier)
+        if target.metadata.isDirectory, !isPackage {
             try await self.refreshDirectoryChange(
-                FileIndexChange(path: url, scope: change.scope),
-                root: root, metadata: metadata, context: context, buffer: buffer
+                FileIndexChange(path: target.url, scope: change.scope),
+                root: target.root, metadata: target.metadata, context: context, buffer: buffer
             )
             return
         }
-        buffer.recordDescendantRemoval(url.path)
-        let identity = context.identity(for: root)
-        buffer.recordUpsert(self.entry(path: url.path, metadata: metadata, identity: identity))
+        buffer.recordDescendantRemoval(target.url.path)
+        let identity = context.identity(for: target.root)
+        buffer.recordUpsert(self.entry(path: target.url.path, metadata: target.metadata, identity: identity))
+    }
+
+    private struct ResolvedRefreshTarget {
+        let url: URL
+        let root: URL
+        let metadata: BulkEntry
+    }
+
+    /// Resolves the actual on-disk spelling after the symlink check so a
+    /// case-only rename on case-insensitive APFS drops the obsolete spelling
+    /// instead of indexing duplicate subtrees under both spellings.
+    private static func resolveCanonicalTarget(
+        url: URL,
+        root: URL,
+        metadata: BulkEntry,
+        context: RefreshBatchContext,
+        buffer: RefreshMutationBuffer
+    ) throws -> ResolvedRefreshTarget? {
+        let targetURL = Self.canonicalURL(url)
+        guard targetURL.path != url.path else {
+            return ResolvedRefreshTarget(url: url, root: root, metadata: metadata)
+        }
+        buffer.recordSubtreeRemoval(url.path)
+        guard let resolvedRoot = context.policy.owner(of: targetURL),
+              !self.hasPackageAncestor(targetURL.path, root: resolvedRoot.path, classifier: context.classifier)
+        else {
+            buffer.recordSubtreeRemoval(targetURL.path)
+            return nil
+        }
+        do {
+            guard let resolvedMetadata = try self.statOrNil(targetURL.path),
+                  !resolvedMetadata.isSymbolicLink
+            else {
+                buffer.recordSubtreeRemoval(targetURL.path)
+                return nil
+            }
+            return ResolvedRefreshTarget(url: targetURL, root: resolvedRoot, metadata: resolvedMetadata)
+        } catch let error as BulkDirectoryError {
+            buffer.recordFailure("\(targetURL.path): \(error.message)", root: resolvedRoot.path)
+            return nil
+        }
     }
 
     private static func refreshDirectoryChange(
@@ -88,186 +151,102 @@ nonisolated extension FileMetadataScanner {
             }
             try await self.refreshChildren(url, root: root, context: context, buffer: buffer)
         case .subtree:
-            if !buffer.isEmpty {
-                try await buffer.flush(to: context.index)
+            if url.path == root.path {
+                if !buffer.isEmpty {
+                    try await buffer.flush(to: context.index)
+                }
+                buffer.markIncompleteSubtreeFlush(root: root.path)
+                let failures = try await self.scan(
+                    root: root, exclusions: context.exclusions, generation: UUID().uuidString,
+                    index: context.index, under: url, roots: context.canonicalRoots
+                )
+                for failure in failures {
+                    buffer.recordFailure(failure, root: root.path)
+                }
+                return
             }
-            let failures = try await self.scan(
-                root: root, exclusions: context.exclusions, generation: UUID().uuidString,
-                index: context.index, under: url, roots: context.canonicalRoots
+            _ = try await self.walkSubtreeIntoBuffer(
+                directory: url, root: root, metadata: metadata, context: context, buffer: buffer
             )
-            for failure in failures {
-                buffer.recordFailure(failure)
-            }
         }
     }
 
-    /// Shared per-batch state for `refreshBatch`, avoiding repeated
-    /// `.gitignore` reads and policy construction across entries in one burst.
-    final class RefreshBatchContext {
-        let configuredRoots: [URL]
-        let canonicalRoots: [URL]
-        let exclusions: [String]
-        let index: FileNameIndex
-        let policy: FileIndexPathPolicy
-        let classifier = PackageClassifier()
-        private let generation = UUID().uuidString
-        private var identities: [String: EntryIdentity] = [:]
-
-        init(configuredRoots: [URL], canonicalRoots: [URL], exclusions: [String], index: FileNameIndex) {
-            self.configuredRoots = configuredRoots
-            self.canonicalRoots = canonicalRoots
-            self.exclusions = exclusions
-            self.index = index
-            self.policy = FileIndexPathPolicy(roots: canonicalRoots, exclusions: exclusions)
+    /// Walks a non-root directory subtree into `buffer` so sibling `.subtree`
+    /// events and newly discovered child folders share one `NoiseTracker` and
+    /// one SQLite transaction instead of opening a transaction per directory.
+    /// Returns `true` when any directory listing under `directory` failed.
+    @discardableResult
+    static func walkSubtreeIntoBuffer(
+        directory: URL,
+        root: URL,
+        metadata: BulkEntry,
+        context: RefreshBatchContext,
+        buffer: RefreshMutationBuffer
+    ) async throws -> Bool {
+        let walker = BulkDirectoryWalker()
+        let rootListing = walker.list(path: directory.path)
+        if let error = rootListing.error {
+            // Do not insert an unreadable newly discovered directory into
+            // `file_entry`, so a later `.children` replay still recurses into it.
+            buffer.recordFailure("\(directory.path): \(error.message)", root: root.path)
+            return true
         }
+        if buffer.overlapsWalkedScope(directory.path) {
+            try await buffer.rotateBatchScan(index: context.index)
+        } else if buffer.hasRemovalsOverlapping(subtree: directory.path) {
+            try await buffer.flush(to: context.index)
+        }
+        buffer.prunePendingUpserts(under: directory.path, ownedBy: root.path)
+        buffer.recordWalkedScope(directory.path)
+        let identity = context.identity(for: root)
+        buffer.recordSubtreeUpsert(self.entry(path: directory.path, metadata: metadata, identity: identity))
 
-        func identity(for root: URL) -> EntryIdentity {
-            if let existing = self.identities[root.path] {
-                return existing
+        var walk = SubtreeWalk(root: root, identity: identity, context: context, buffer: buffer)
+        var hadFailure = false
+        try await walk.collect(rootListing.entries, in: directory.path)
+        while let current = walk.pending.popLast() {
+            try Task.checkCancellation()
+            let listing = walker.list(path: current)
+            if let error = listing.error {
+                hadFailure = true
+                buffer.recordFailure("\(current): \(error.message)", root: root.path)
             }
-            let created = EntryIdentity(root: root, generation: self.generation)
-            self.identities[root.path] = created
-            return created
+            try await walk.collect(listing.entries, in: current)
         }
-
-        /// Resolves aliases in the parent, but leaves the final component
-        /// intact so a symlink event cannot turn into an update of its target.
-        func canonicalChangeURL(_ url: URL) -> URL {
-            let standardized = url.standardized.path
-            if let match = zip(self.configuredRoots, self.canonicalRoots)
-                .first(where: { $0.0.standardized.path == standardized })?.1
-            {
-                return match
-            }
-            return FileMetadataScanner.canonicalURL(url.deletingLastPathComponent())
-                .appendingPathComponent(url.lastPathComponent, isDirectory: url.hasDirectoryPath)
+        if !hadFailure {
+            buffer.recordReconcileScope(FileIndexReconcileScope(root: root.path, path: directory.path))
         }
+        return hadFailure
     }
 
-    /// Accumulates entry and shallow-children index mutations across one
-    /// refresh batch so SQLite applies them in a single transaction per chunk.
-    final class RefreshMutationBuffer {
-        var upserts: [IndexedFile] = []
-        var removeSubtrees: [String] = []
-        var removeDescendantsOf: [String] = []
-        var failures: [String] = []
-        private var touchedParents = Set<String>()
-        private var subtreeRemovalSet = Set<String>()
-        private var upsertPaths = Set<String>()
-        private var upsertAncestors = Set<String>()
+    private struct SubtreeWalk {
+        let root: URL
+        let identity: EntryIdentity
+        let context: RefreshBatchContext
+        let buffer: RefreshMutationBuffer
+        var pending: [String] = []
+        var budget = FileIndexScanBudget()
 
-        var pendingCount: Int {
-            self.upserts.count + self.removeSubtrees.count + self.removeDescendantsOf.count
-        }
-
-        var isEmpty: Bool {
-            self.pendingCount == 0
-        }
-
-        func recordUpsert(_ file: IndexedFile) {
-            self.upserts.append(file)
-            self.upsertPaths.insert(file.path)
-            var ancestor = Self.parentDirectory(of: file.path)
-            self.touchedParents.insert(ancestor)
-            while self.upsertAncestors.insert(ancestor).inserted {
-                let next = Self.parentDirectory(of: ancestor)
-                if next == ancestor || next.isEmpty {
-                    break
+        mutating func collect(_ entries: [BulkEntry], in directory: String) async throws {
+            for entry in entries {
+                try Task.checkCancellation()
+                try await self.budget.yieldIfNeeded()
+                guard FileMetadataScanner.isIndexable(entry) else { continue }
+                let name = entry.name.utf8.allSatisfy { $0 < 0x80 }
+                    ? entry.name
+                    : entry.name.precomposedStringWithCanonicalMapping
+                let path = FileMetadataScanner.join(directory, name)
+                guard self.context.policy.ownsChild(
+                    name: name, path: path, inDirectory: directory, ownedBy: self.root.path
+                ) else { continue }
+                if entry.isDirectory, !FileMetadataScanner.isPackage(entry, classifier: self.context.classifier) {
+                    self.pending.append(path)
                 }
-                ancestor = next
+                self.buffer.recordSubtreeUpsert(
+                    FileMetadataScanner.entry(path: path, metadata: entry, identity: self.identity)
+                )
+                try await self.buffer.flushIfFull(to: self.context.index, inFlightSubtreeRoot: self.root.path)
             }
-        }
-
-        func recordSubtreeRemoval(_ path: String) {
-            let normalized = path.utf8.allSatisfy { $0 < 0x80 } ? path : path.precomposedStringWithCanonicalMapping
-            // `applyChanges` runs removals before upserts, so any earlier
-            // pending upsert covered by a later removal must be pruned here
-            // rather than resurrecting the removed row on flush.
-            if self.upsertPaths.contains(normalized) || self.upsertAncestors.contains(normalized) {
-                let prefix = normalized + "/"
-                self.upserts.removeAll { file in
-                    guard file.path == normalized || file.path.hasPrefix(prefix) else { return false }
-                    self.upsertPaths.remove(file.path)
-                    return true
-                }
-            }
-            self.removeSubtrees.append(normalized)
-            self.subtreeRemovalSet.insert(normalized)
-            self.touchedParents.insert(Self.parentDirectory(of: normalized))
-        }
-
-        func recordDescendantRemoval(_ path: String) {
-            let normalized = path.utf8.allSatisfy { $0 < 0x80 } ? path : path.precomposedStringWithCanonicalMapping
-            if self.upsertAncestors.contains(normalized) {
-                let prefix = normalized + "/"
-                self.upserts.removeAll { file in
-                    guard file.path.hasPrefix(prefix) else { return false }
-                    self.upsertPaths.remove(file.path)
-                    return true
-                }
-            }
-            self.removeDescendantsOf.append(normalized)
-            self.touchedParents.insert(normalized)
-            self.touchedParents.insert(Self.parentDirectory(of: normalized))
-        }
-
-        func recordFailure(_ failure: String) {
-            if self.failures.count < 12 {
-                self.failures.append(failure)
-            }
-        }
-
-        /// Whether any pending mutation could affect `index.children(under: directory)`.
-        func overlaps(directory: String) -> Bool {
-            if self.touchedParents.contains(directory) {
-                return true
-            }
-            if self.subtreeRemovalSet.isEmpty {
-                return false
-            }
-            var candidate = directory
-            while true {
-                if self.subtreeRemovalSet.contains(candidate) {
-                    return true
-                }
-                let parent = Self.parentDirectory(of: candidate)
-                if parent == candidate || parent.isEmpty {
-                    return false
-                }
-                candidate = parent
-            }
-        }
-
-        func flushIfFull(to index: FileNameIndex) async throws {
-            guard self.pendingCount >= FileMetadataScanner.scanBatchSize else { return }
-            try await self.flush(to: index)
-        }
-
-        func flush(to index: FileNameIndex) async throws {
-            guard !self.isEmpty else { return }
-            let upserts = self.upserts
-            let removeSubtrees = self.removeSubtrees
-            let removeDescendantsOf = self.removeDescendantsOf
-            self.upserts.removeAll(keepingCapacity: true)
-            self.removeSubtrees.removeAll(keepingCapacity: true)
-            self.removeDescendantsOf.removeAll(keepingCapacity: true)
-            self.touchedParents.removeAll(keepingCapacity: true)
-            self.subtreeRemovalSet.removeAll(keepingCapacity: true)
-            self.upsertPaths.removeAll(keepingCapacity: true)
-            self.upsertAncestors.removeAll(keepingCapacity: true)
-            try await index.applyChanges(
-                upserts: upserts,
-                removeSubtrees: removeSubtrees,
-                removeDescendantsOf: removeDescendantsOf
-            )
-        }
-
-        private static func parentDirectory(of path: String) -> String {
-            let bytes = path.utf8
-            guard let slash = bytes.lastIndex(of: UInt8(ascii: "/")), slash != bytes.startIndex else {
-                return "/"
-            }
-            return String(Substring(bytes[..<slash]))
         }
     }
 }

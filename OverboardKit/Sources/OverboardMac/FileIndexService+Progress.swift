@@ -10,9 +10,9 @@ import OverboardCore
 /// of the index". Missing an ID costs a longer replay; passing one costs a
 /// silently stale index, which nothing would ever repair. So every path that
 /// moves an ID forward demands that nothing is dirty, no scan or refresh is in
-/// flight, no history replay is pending, and no earlier pass was aborted.
-/// Per-path permission/read failures are surfaced in `issues` without blocking
-/// progress, matching directory-listing failures.
+/// flight, no history replay is pending, and no earlier pass aborted or hit
+/// per-path read/permission failures. Idle WAL truncation still runs when
+/// progress is blocked so an unreadable folder never leaves a large WAL behind.
 extension FileIndexService {
     /// Bump when the scanner's notion of what to index changes (noise rules,
     /// what counts as hidden, ...): saved progress then stops matching and every
@@ -84,13 +84,48 @@ extension FileIndexService {
         self.pendingHistoryStreams = 0
     }
 
-    /// Whether the index provably reflects every event delivered so far.
-    private var isIdleForCheckpoint: Bool {
-        !self.isIndexing && self.refreshTask == nil && self.dirtyPaths.isEmpty && !self.isProgressBlocked
-            && self.pendingHistoryStreams == 0 && !self.eventStreams.isEmpty && self.index != nil
+    /// Drops saved `scan_state` for roots affected by a failed or aborted
+    /// refresh so the next launch runs a full scan instead of replaying a
+    /// shallow `.children` diff that could skip unreadable subdirectories.
+    func invalidateProgress(for changes: [FileIndexChange], fallbackToAll: Bool, index: FileNameIndex) async {
+        let roots: [URL]
+        if fallbackToAll {
+            roots = self.activeRoots
+        } else {
+            var seen = Set<String>()
+            var matched: [URL] = []
+            for change in changes {
+                let parentResolved = FileMetadataScanner.canonicalURL(change.path.deletingLastPathComponent())
+                    .appendingPathComponent(change.path.lastPathComponent, isDirectory: change.path.hasDirectoryPath)
+                let fullResolved = FileMetadataScanner.canonicalURL(change.path)
+                for candidate in [parentResolved, fullResolved] {
+                    if let owner = self.pathPolicy.owner(of: candidate), seen.insert(owner.path).inserted {
+                        matched.append(owner)
+                    }
+                }
+            }
+            roots = matched.isEmpty ? self.activeRoots : matched
+        }
+        await Task {
+            for root in roots {
+                try? await index.clearScanState(root: root.path)
+            }
+        }.value
     }
 
-    /// Advances the saved event ID to "now", once the index has caught up.
+    /// Whether the index is idle for WAL truncation (even if progress is blocked).
+    private var isIdleForWALMaintenance: Bool {
+        !self.isIndexing && self.refreshTask == nil && self.dirtyPaths.isEmpty && self.index != nil
+    }
+
+    /// Whether the index provably reflects every event delivered so far.
+    private var isIdleForCheckpoint: Bool {
+        self.isIdleForWALMaintenance && !self.isProgressBlocked
+            && self.pendingHistoryStreams == 0 && !self.eventStreams.isEmpty
+    }
+
+    /// Advances the saved event ID to "now", once the index has caught up, and
+    /// truncates the WAL once bursts settle to idle.
     ///
     /// "Now" is only safe because of the flush: the roots may be split across
     /// streams that deliver independently, so having handled event 100 from one
@@ -100,7 +135,7 @@ extension FileIndexService {
     /// have already been queued ahead of the completion check, which then
     /// re-verifies that nothing became dirty in the meantime.
     func checkpointProgressIfIdle() {
-        guard self.isIdleForCheckpoint else { return }
+        guard self.isIdleForWALMaintenance else { return }
         if let last = self.lastCheckpoint {
             let elapsed = Date().timeIntervalSince(last)
             if elapsed < Self.checkpointInterval {
@@ -111,6 +146,12 @@ extension FileIndexService {
         self.idleCheckpointTask?.cancel()
         self.idleCheckpointTask = nil
         self.lastCheckpoint = Date()
+        guard self.isIdleForCheckpoint else {
+            if let index {
+                Task { try? await index.checkpointIfNeededWhenIdle() }
+            }
+            return
+        }
         let candidate = UInt64(FSEventsGetCurrentEventId())
         let generation = self.lifecycleGeneration
         for stream in self.eventStreams {

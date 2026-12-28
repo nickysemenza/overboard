@@ -17,17 +17,19 @@ extension FileIndexService {
         self.lastOpenedTask?.cancel()
         self.lastOpenedTask = Task.detached(priority: .background) {
             while !Task.isCancelled {
-                try? await index.setLastOpened(Self.spotlightLastOpened())
+                if let dates = Self.spotlightLastOpened() {
+                    try? await index.setLastOpened(dates)
+                }
                 try? await Task.sleep(for: Self.lastOpenedRefresh)
             }
         }
     }
 
-    nonisolated static func spotlightLastOpened() -> [String: Date] {
+    nonisolated static func spotlightLastOpened() -> [String: Date]? {
         let predicate = "kMDItemLastUsedDate >= $time.today(-\(self.lastOpenedWindowDays))" as CFString
-        guard let query = MDQueryCreate(kCFAllocatorDefault, predicate, nil, nil) else { return [:] }
+        guard let query = MDQueryCreate(kCFAllocatorDefault, predicate, nil, nil) else { return nil }
         MDQuerySetSearchScope(query, [NSHomeDirectory()] as CFArray, 0)
-        guard MDQueryExecute(query, CFOptionFlags(kMDQuerySynchronous.rawValue)) else { return [:] }
+        guard MDQueryExecute(query, CFOptionFlags(kMDQuerySynchronous.rawValue)) else { return nil }
         var dates: [String: Date] = [:]
         for position in 0 ..< MDQueryGetResultCount(query) {
             guard let raw = MDQueryGetResultAtIndex(query, position) else { continue }

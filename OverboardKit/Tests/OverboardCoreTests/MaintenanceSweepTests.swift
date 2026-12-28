@@ -47,7 +47,7 @@ struct MaintenanceSweepTests {
         try await store.delete(id: bravo.id)
         try await store.purge(keepingLatest: 100) // only the tombstone is a victim
 
-        _ = try await store.maintenanceSweep() // VACUUM + FTS rebuild
+        _ = try await store.maintenanceSweep(forceCompact: true) // VACUUM + FTS rebuild
 
         // Each survivor must resolve to its own id, not a shifted neighbour.
         #expect(try await store.search("charlie").map(\.id) == [charlie.id])
@@ -96,5 +96,48 @@ struct MaintenanceSweepTests {
         #expect(first.orphanedBlobsDeleted == 1)
         let second = try await store.maintenanceSweep()
         #expect(second == ClipStore.SweepResult(orphanedBlobsDeleted: 0, missingBlobs: 0))
+    }
+
+    @Test func skipsVacuumWhenDatabaseHasNoFreelistBloat() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("overboard-sweep-disk-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let pool = try OverboardDatabase.open(at: dir)
+        let blobs = try BlobStore(directory: dir.appendingPathComponent("blobs", isDirectory: true))
+        let store = ClipStore(dbWriter: pool, blobs: blobs)
+
+        _ = try await store.ingest(self.textSnapshot("clean clip"))
+        let traced = TracedSQL()
+        try await pool.writeWithoutTransaction { db in
+            db.trace { event in
+                if case let .statement(statement) = event {
+                    traced.record(statement.sql)
+                }
+            }
+        }
+
+        _ = try await store.maintenanceSweep()
+        #expect(!traced.didRunVacuum())
+        #expect(try await store.search("clean clip").count == 1)
+
+        _ = try await store.maintenanceSweep(forceCompact: true)
+        #expect(traced.didRunVacuum())
+        #expect(try await store.search("clean clip").count == 1)
+    }
+}
+
+private final class TracedSQL: @unchecked Sendable {
+    private let lock = NSLock()
+    private var statements: [String] = []
+
+    func record(_ sql: String) {
+        self.lock.withLock { self.statements.append(sql) }
+    }
+
+    func didRunVacuum() -> Bool {
+        self.lock.withLock {
+            self.statements.contains { $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "VACUUM" }
+        }
     }
 }

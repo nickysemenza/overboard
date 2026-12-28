@@ -202,4 +202,67 @@ struct FileIndexIncrementalTests {
         #expect(try await index.search("ephemeral.txt").isEmpty)
         #expect(try await index.search("branch").isEmpty)
     }
+
+    @Test func refreshBatchPrunesCombiningCharacterDescendantUnderHiddenFolder() async throws {
+        let root = try self.fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let parent = root.appendingPathComponent("dir", isDirectory: true)
+        let hidden = parent.appendingPathComponent("branch", isDirectory: true)
+        try FileManager.default.createDirectory(at: hidden, withIntermediateDirectories: true)
+        let index = try FileNameIndex()
+        _ = try await FileMetadataScanner.scan(root: root, exclusions: [], generation: "initial", index: index)
+
+        // A path component starting with a combining accent breaks Swift
+        // String.hasPrefix(".../branch/") because `/` + U+0301 forms one
+        // grapheme cluster, while SQLite compares UTF-8 bytes.
+        let combiningDir = hidden.appendingPathComponent("\u{0301}nested", isDirectory: true)
+        try FileManager.default.createDirectory(at: combiningDir, withIntermediateDirectories: true)
+        let leaf = combiningDir.appendingPathComponent("ephemeral.txt")
+        try Data("v1".utf8).write(to: leaf)
+        #expect(chflags(hidden.path, UInt32(UF_HIDDEN)) == 0)
+
+        let issues = try await FileMetadataScanner.refreshBatch(
+            [
+                FileIndexChange(path: leaf, scope: .entry),
+                FileIndexChange(path: parent, scope: .children),
+            ],
+            roots: [root],
+            exclusions: [],
+            index: index
+        )
+        #expect(issues.isEmpty)
+        #expect(try await index.search("ephemeral.txt").isEmpty)
+        #expect(try await index.search("branch").isEmpty)
+    }
+
+    @Test func refreshBatchBatchesSiblingSubtreesAndReconcilesStaleEntries() async throws {
+        let root = try self.fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let index = try FileNameIndex()
+        // Pre-seed a stale file under dir-0 to verify deletion reconciliation.
+        let dir0 = root.appendingPathComponent("dir-0", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir0, withIntermediateDirectories: true)
+        let stale = dir0.appendingPathComponent("stale-old.swift")
+        try Data().write(to: stale)
+        _ = try await FileMetadataScanner.scan(root: root, exclusions: [], generation: "initial", index: index)
+        try FileManager.default.removeItem(at: stale)
+
+        var changes: [FileIndexChange] = []
+        for offset in 0 ..< 40 {
+            let folder = root.appendingPathComponent("dir-\(offset)", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data().write(to: folder.appendingPathComponent("item-\(offset).swift"))
+            changes.append(FileIndexChange(path: folder, scope: .subtree))
+        }
+
+        let issues = try await FileMetadataScanner.refreshBatch(
+            changes, roots: [root], exclusions: [], index: index
+        )
+        #expect(issues.isEmpty)
+        #expect(try await index.count() == 80)
+        #expect(try await index.search("stale-old.swift").isEmpty)
+        #expect(try await index.search("item-39.swift").map(\.id).contains(
+            "file:" + root.appendingPathComponent("dir-39/item-39.swift").path
+        ))
+    }
 }
