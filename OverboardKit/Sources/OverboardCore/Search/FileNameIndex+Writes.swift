@@ -43,44 +43,43 @@ public extension FileNameIndex {
         removeDescendantsOf: [String] = [],
         seenIn scanID: String? = nil,
         seenPaths: [String] = [],
-        reconcileSubtrees: [FileIndexReconcileScope] = []
+        reconcileSubtrees: [FileIndexReconcileScope] = [],
+        invalidateScanStateRoots: [String] = []
     ) async throws -> Bool {
         guard !upserts.isEmpty || !removeSubtrees.isEmpty
             || !removeDescendantsOf.isEmpty || !reconcileSubtrees.isEmpty
+            || !invalidateScanStateRoots.isEmpty
         else { return true }
         if let scanID, !seenPaths.isEmpty {
             self.recordSeenPaths(seenPaths, in: scanID)
         }
         let normalizedDescendants = removeDescendantsOf.map(\.precomposedStringWithCanonicalMapping)
         let normalizedSubtrees = removeSubtrees.map(\.precomposedStringWithCanonicalMapping)
+        let normalizedInvalidations = invalidateScanStateRoots.map(\.precomposedStringWithCanonicalMapping)
         let seen = scanID.flatMap { self.activeScans[$0] }
         let reconcileIncomplete = !reconcileSubtrees.isEmpty && seen?.isIncomplete == true
         let scopesToReconcile = reconcileIncomplete ? [] : reconcileSubtrees
         if !scopesToReconcile.isEmpty {
             seen?.prepareForLookup()
         }
+        let batch = FileIndexChangeBatch(
+            upserts: upserts,
+            removeSubtrees: normalizedSubtrees,
+            removeDescendantsOf: normalizedDescendants,
+            reconcileSubtrees: scopesToReconcile,
+            seen: seen,
+            invalidateScanStateRoots: normalizedInvalidations
+        )
         let total = normalizedDescendants.count + normalizedSubtrees.count + upserts.count
         if total <= Self.writeBatchSize {
             try Task.checkCancellation()
-            let didMutate = try await self.writeChanges(
-                upserts: upserts,
-                removeSubtrees: normalizedSubtrees,
-                removeDescendantsOf: normalizedDescendants,
-                reconcileSubtrees: scopesToReconcile,
-                seen: seen
-            )
+            let didMutate = try await self.writeChanges(batch)
             if didMutate {
                 self.hasUncheckpointedWrites = true
             }
             return !reconcileIncomplete
         }
-        try await self.applyChunkedChanges(
-            upserts: upserts,
-            removeSubtrees: normalizedSubtrees,
-            removeDescendantsOf: normalizedDescendants,
-            reconcileSubtrees: scopesToReconcile,
-            seen: seen
-        )
+        try await self.applyChunkedChanges(batch)
         return !reconcileIncomplete
     }
 
@@ -160,66 +159,75 @@ private extension FileNameIndex {
         }
     }
 
-    func applyChunkedChanges(
-        upserts: [IndexedFile],
-        removeSubtrees: [String],
-        removeDescendantsOf: [String],
-        reconcileSubtrees: [FileIndexReconcileScope],
-        seen: SeenPathSet?
-    ) async throws {
-        for offset in stride(from: 0, to: removeDescendantsOf.count, by: Self.writeBatchSize) {
+    struct FileIndexChangeBatch {
+        var upserts: [IndexedFile] = []
+        var removeSubtrees: [String] = []
+        var removeDescendantsOf: [String] = []
+        var reconcileSubtrees: [FileIndexReconcileScope] = []
+        var seen: SeenPathSet?
+        var invalidateScanStateRoots: [String] = []
+    }
+
+    func applyChunkedChanges(_ batch: FileIndexChangeBatch) async throws {
+        // Clear affected scan_state rows first so a cancellation mid-chunk
+        // never leaves a saved checkpoint vouching for partial mutations.
+        if !batch.invalidateScanStateRoots.isEmpty {
             try Task.checkCancellation()
-            let end = min(offset + Self.writeBatchSize, removeDescendantsOf.count)
-            let slice = Array(removeDescendantsOf[offset ..< end])
-            if try await self.writeChanges(upserts: [], removeSubtrees: [], removeDescendantsOf: slice) {
+            if try await self.writeChanges(FileIndexChangeBatch(
+                invalidateScanStateRoots: batch.invalidateScanStateRoots
+            )) {
                 self.hasUncheckpointedWrites = true
             }
         }
-        for offset in stride(from: 0, to: removeSubtrees.count, by: Self.writeBatchSize) {
+        for offset in stride(from: 0, to: batch.removeDescendantsOf.count, by: Self.writeBatchSize) {
             try Task.checkCancellation()
-            let end = min(offset + Self.writeBatchSize, removeSubtrees.count)
-            let slice = Array(removeSubtrees[offset ..< end])
-            if try await self.writeChanges(upserts: [], removeSubtrees: slice, removeDescendantsOf: []) {
+            let end = min(offset + Self.writeBatchSize, batch.removeDescendantsOf.count)
+            let slice = Array(batch.removeDescendantsOf[offset ..< end])
+            if try await self.writeChanges(FileIndexChangeBatch(removeDescendantsOf: slice)) {
                 self.hasUncheckpointedWrites = true
             }
         }
-        if !reconcileSubtrees.isEmpty {
+        for offset in stride(from: 0, to: batch.removeSubtrees.count, by: Self.writeBatchSize) {
             try Task.checkCancellation()
-            if try await self.writeChanges(
-                upserts: [], removeSubtrees: [], removeDescendantsOf: [],
-                reconcileSubtrees: reconcileSubtrees, seen: seen
-            ) {
+            let end = min(offset + Self.writeBatchSize, batch.removeSubtrees.count)
+            let slice = Array(batch.removeSubtrees[offset ..< end])
+            if try await self.writeChanges(FileIndexChangeBatch(removeSubtrees: slice)) {
                 self.hasUncheckpointedWrites = true
             }
         }
-        for offset in stride(from: 0, to: upserts.count, by: Self.writeBatchSize) {
+        if !batch.reconcileSubtrees.isEmpty {
             try Task.checkCancellation()
-            let end = min(offset + Self.writeBatchSize, upserts.count)
-            if try await self.writeBatch(Array(upserts[offset ..< end])) {
+            if try await self.writeChanges(FileIndexChangeBatch(
+                reconcileSubtrees: batch.reconcileSubtrees, seen: batch.seen
+            )) {
+                self.hasUncheckpointedWrites = true
+            }
+        }
+        for offset in stride(from: 0, to: batch.upserts.count, by: Self.writeBatchSize) {
+            try Task.checkCancellation()
+            let end = min(offset + Self.writeBatchSize, batch.upserts.count)
+            if try await self.writeBatch(Array(batch.upserts[offset ..< end])) {
                 self.hasUncheckpointedWrites = true
             }
         }
     }
 
     func writeBatch(_ files: [IndexedFile]) async throws -> Bool {
-        try await self.writeChanges(upserts: files, removeSubtrees: [], removeDescendantsOf: [])
+        try await self.writeChanges(FileIndexChangeBatch(upserts: files))
     }
 
-    func writeChanges(
-        upserts: [IndexedFile],
-        removeSubtrees: [String],
-        removeDescendantsOf: [String],
-        reconcileSubtrees: [FileIndexReconcileScope] = [],
-        seen: SeenPathSet? = nil
-    ) async throws -> Bool {
+    func writeChanges(_ batch: FileIndexChangeBatch) async throws -> Bool {
         try await self.database.write { db in
             let before = db.totalChangesCount
-            try Self.deleteDescendants(of: removeDescendantsOf, in: db)
-            try Self.deleteSubtrees(removeSubtrees, in: db)
+            for root in batch.invalidateScanStateRoots {
+                try db.execute(sql: "DELETE FROM scan_state WHERE root = ?", arguments: [root])
+            }
+            try Self.deleteDescendants(of: batch.removeDescendantsOf, in: db)
+            try Self.deleteSubtrees(batch.removeSubtrees, in: db)
             // Reconcile before upserts so a later `.entry` upsert in the same
             // batch cannot be deleted by an earlier subtree's reconciliation.
-            try Self.reconcile(reconcileSubtrees, seen: seen, in: db)
-            try Self.upsertRows(upserts, in: db)
+            try Self.reconcile(batch.reconcileSubtrees, seen: batch.seen, in: db)
+            try Self.upsertRows(batch.upserts, in: db)
             return db.totalChangesCount != before
         }
     }

@@ -95,17 +95,22 @@ extension FileIndexService {
             var seen = Set<String>()
             var matched: [URL] = []
             for change in changes {
-                let url = FileMetadataScanner.canonicalURL(change.path.deletingLastPathComponent())
+                let parentResolved = FileMetadataScanner.canonicalURL(change.path.deletingLastPathComponent())
                     .appendingPathComponent(change.path.lastPathComponent, isDirectory: change.path.hasDirectoryPath)
-                if let owner = self.pathPolicy.owner(of: url), seen.insert(owner.path).inserted {
-                    matched.append(owner)
+                let fullResolved = FileMetadataScanner.canonicalURL(change.path)
+                for candidate in [parentResolved, fullResolved] {
+                    if let owner = self.pathPolicy.owner(of: candidate), seen.insert(owner.path).inserted {
+                        matched.append(owner)
+                    }
                 }
             }
             roots = matched.isEmpty ? self.activeRoots : matched
         }
-        for root in roots {
-            try? await index.clearScanState(root: root.path)
-        }
+        await Task {
+            for root in roots {
+                try? await index.clearScanState(root: root.path)
+            }
+        }.value
     }
 
     /// Whether the index is idle for WAL truncation (even if progress is blocked).

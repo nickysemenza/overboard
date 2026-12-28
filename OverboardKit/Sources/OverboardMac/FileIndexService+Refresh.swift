@@ -35,6 +35,7 @@ nonisolated extension FileMetadataScanner {
             }
             return buffer.failures
         } catch {
+            await buffer.invalidateIncompleteState(in: index)
             if buffer.usesBatchScan {
                 try? await index.discardScan(buffer.batchScanID)
             }
@@ -59,8 +60,15 @@ nonisolated extension FileMetadataScanner {
             metadata = try self.statOrNil(url.path)
         } catch let error as BulkDirectoryError {
             // Preserve existing metadata and keep processing the rest of the
-            // batch when one path is unreadable (e.g. EACCES).
-            buffer.recordFailure("\(url.path): \(error.message)")
+            // batch when one path is unreadable (e.g. EACCES). Resolve the
+            // canonical prefix too so case-different spellings still invalidate
+            // the actual nested root's saved progress.
+            buffer.recordFailure("\(url.path): \(error.message)", root: root.path)
+            if let canonicalOwner = context.policy.owner(of: Self.canonicalURL(url)),
+               canonicalOwner.path != root.path
+            {
+                buffer.recordFailure("\(url.path): \(error.message)", root: canonicalOwner.path)
+            }
             return
         }
         guard let metadata, !metadata.isSymbolicLink else {
@@ -119,7 +127,7 @@ nonisolated extension FileMetadataScanner {
             }
             return ResolvedRefreshTarget(url: targetURL, root: resolvedRoot, metadata: resolvedMetadata)
         } catch let error as BulkDirectoryError {
-            buffer.recordFailure("\(targetURL.path): \(error.message)")
+            buffer.recordFailure("\(targetURL.path): \(error.message)", root: resolvedRoot.path)
             return nil
         }
     }
@@ -152,7 +160,7 @@ nonisolated extension FileMetadataScanner {
                     index: context.index, under: url, roots: context.canonicalRoots
                 )
                 for failure in failures {
-                    buffer.recordFailure(failure)
+                    buffer.recordFailure(failure, root: root.path)
                 }
                 return
             }
@@ -179,7 +187,7 @@ nonisolated extension FileMetadataScanner {
         if let error = rootListing.error {
             // Do not insert an unreadable newly discovered directory into
             // `file_entry`, so a later `.children` replay still recurses into it.
-            buffer.recordFailure("\(directory.path): \(error.message)")
+            buffer.recordFailure("\(directory.path): \(error.message)", root: root.path)
             return true
         }
         if buffer.overlapsWalkedScope(directory.path) {
@@ -200,11 +208,12 @@ nonisolated extension FileMetadataScanner {
             let listing = walker.list(path: current)
             if let error = listing.error {
                 hadFailure = true
-                buffer.recordFailure("\(current): \(error.message)")
+                buffer.recordFailure("\(current): \(error.message)", root: root.path)
             }
             try await walk.collect(listing.entries, in: current)
         }
         if !hadFailure {
+            buffer.markSubtreeWalkCompleted(root: root.path)
             buffer.recordReconcileScope(FileIndexReconcileScope(root: root.path, path: directory.path))
         }
         return hadFailure
@@ -236,7 +245,7 @@ nonisolated extension FileMetadataScanner {
                 self.buffer.recordSubtreeUpsert(
                     FileMetadataScanner.entry(path: path, metadata: entry, identity: self.identity)
                 )
-                try await self.buffer.flushIfFull(to: self.context.index)
+                try await self.buffer.flushIfFull(to: self.context.index, inFlightSubtreeRoot: self.root.path)
             }
         }
     }

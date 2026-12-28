@@ -65,4 +65,102 @@ struct FileIndexRefreshEdgeCaseTests {
             "file:" + upper.appendingPathComponent("name.txt").path,
         ])
     }
+
+    @Test @MainActor
+    func caseResolvedNestedRootFailureInvalidatesNestedRootProgress() async throws {
+        let parent = try self.fixture()
+        let nested = parent.appendingPathComponent("NESTED", isDirectory: true)
+        let lowerNested = parent.appendingPathComponent("nested", isDirectory: true)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        let outer = nested.appendingPathComponent("outer", isDirectory: true)
+        let locked = outer.appendingPathComponent("locked", isDirectory: true)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: locked.path)
+            try? FileManager.default.removeItem(at: parent)
+        }
+        guard FileManager.default.fileExists(atPath: lowerNested.path) else { return }
+
+        let dbDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dbDir) }
+        let index = try FileNameIndex(url: dbDir.appendingPathComponent("files.sqlite"))
+
+        let first = FileIndexService(index: index, roots: [parent, nested], exclusions: [])
+        first.start()
+        await first.scanTask?.value
+        #expect(try await Set(index.scanStates().map(\.root)) == Set([parent.path, nested.path]))
+
+        try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true)
+        let buried = locked.appendingPathComponent("buried.txt")
+        try Data("hidden".utf8).write(to: buried)
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: locked.path)
+
+        first.enqueueChange(lowerNested.path, scope: .children)
+        first.scheduleRefresh(delay: .zero)
+        await first.refreshTask?.value
+        first.stop()
+
+        let remainingRoots = try await Set(index.scanStates().map(\.root))
+        #expect(!remainingRoots.contains(nested.path))
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: locked.path)
+        let second = FileIndexService(index: index, roots: [parent, nested], exclusions: [])
+        second.start()
+        defer { second.stop() }
+        await second.scanTask?.value
+        #expect(try await index.search("buried.txt").map(\.id).contains("file:" + buried.path))
+    }
+
+    @Test @MainActor
+    func cancellationAfterPartialDiscoveryCommitStillClearsScanState() async throws {
+        let root = try self.fixture()
+        let outer = root.appendingPathComponent("outer", isDirectory: true)
+        let locked = outer.appendingPathComponent("locked", isDirectory: true)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: locked.path)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let dbDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dbDir) }
+        let index = try FileNameIndex(url: dbDir.appendingPathComponent("files.sqlite"))
+
+        let committedGate = LifecycleReadGate<Void>()
+        var operations = FileIndexOperations()
+        operations.refreshBatch = { request in
+            let failures = try await FileMetadataScanner.refreshBatch(
+                request.changes, roots: request.roots, exclusions: request.exclusions, index: request.index
+            )
+            await committedGate.read()
+            return failures
+        }
+        let service = FileIndexService(index: index, roots: [root], exclusions: [], operations: operations)
+        service.start()
+        await service.scanTask?.value
+        #expect(try await index.scanStates().map(\.root) == [root.path])
+
+        try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true)
+        let buried = locked.appendingPathComponent("buried.txt")
+        try Data("hidden".utf8).write(to: buried)
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: locked.path)
+
+        service.enqueueChange(root.path, scope: .children)
+        service.scheduleRefresh(delay: .zero)
+        await committedGate.waitForReads(1)
+        let refreshTask = service.refreshTask
+        // Stop (cancelling `refreshTask`) AFTER partial discovery committed,
+        // BEFORE `performRefresh` receives the returned failures.
+        service.stop()
+        await committedGate.release(returning: ())
+        await refreshTask?.value
+
+        #expect(try await index.scanStates().isEmpty)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: locked.path)
+        let relaunched = FileIndexService(index: index, roots: [root], exclusions: [])
+        relaunched.start()
+        defer { relaunched.stop() }
+        await relaunched.scanTask?.value
+        #expect(try await index.search("buried.txt").map(\.id).contains("file:" + buried.path))
+    }
 }

@@ -56,6 +56,8 @@ nonisolated extension FileMetadataScanner {
         var seenPaths: [String] = []
         var reconcileScopes: [FileIndexReconcileScope] = []
         var failures: [String] = []
+        private var failedRoots = Set<String>()
+        private var flushedIncompleteSubtreeRoots = Set<String>()
         private var touchedParents = Set<String>()
         private var subtreeRemovalSet = Set<String>()
         private var upsertPaths = Set<String>()
@@ -67,7 +69,8 @@ nonisolated extension FileMetadataScanner {
         }
 
         var isEmpty: Bool {
-            self.pendingCount == 0 && self.reconcileScopes.isEmpty && self.seenPaths.isEmpty
+            self.pendingCount == 0 && self.reconcileScopes.isEmpty
+                && self.seenPaths.isEmpty && self.failedRoots.isEmpty
         }
 
         func recordUpsert(_ file: IndexedFile) {
@@ -157,10 +160,32 @@ nonisolated extension FileMetadataScanner {
             self.touchedParents.insert(Self.parentDirectory(of: normalized))
         }
 
-        func recordFailure(_ failure: String) {
+        func recordFailure(_ failure: String, root: String? = nil) {
             if self.failures.count < 12 {
                 self.failures.append(failure)
             }
+            if let root {
+                self.failedRoots.insert(Self.precomposed(root))
+            }
+        }
+
+        func markSubtreeWalkCompleted(root: String) {
+            self.flushedIncompleteSubtreeRoots.remove(Self.precomposed(root))
+        }
+
+        /// Clears `scan_state` in an uncancelled task if a refresh exits early
+        /// (e.g. via cancellation) after flushing partial discovery or logging
+        /// per-path failures, so a relaunch never skips missing files.
+        func invalidateIncompleteState(in index: FileNameIndex) async {
+            let roots = self.failedRoots.union(self.flushedIncompleteSubtreeRoots)
+            guard !roots.isEmpty else { return }
+            self.failedRoots.removeAll()
+            self.flushedIncompleteSubtreeRoots.removeAll()
+            await Task {
+                for root in roots {
+                    try? await index.clearScanState(root: root)
+                }
+            }.value
         }
 
         /// Whether any pending mutation could affect `index.children(under: directory)`.
@@ -194,8 +219,11 @@ nonisolated extension FileMetadataScanner {
             }
         }
 
-        func flushIfFull(to index: FileNameIndex) async throws {
+        func flushIfFull(to index: FileNameIndex, inFlightSubtreeRoot: String? = nil) async throws {
             guard self.pendingCount >= FileMetadataScanner.scanBatchSize else { return }
+            if let inFlightSubtreeRoot {
+                self.flushedIncompleteSubtreeRoots.insert(Self.precomposed(inFlightSubtreeRoot))
+            }
             try await self.flush(to: index)
         }
 
@@ -206,25 +234,36 @@ nonisolated extension FileMetadataScanner {
             let removeDescendantsOf = self.removeDescendantsOf
             let seenPaths = self.seenPaths
             let reconcileScopes = self.reconcileScopes
+            let invalidateRoots = Array(self.failedRoots)
             self.upserts.removeAll(keepingCapacity: true)
             self.removeSubtrees.removeAll(keepingCapacity: true)
             self.removeDescendantsOf.removeAll(keepingCapacity: true)
             self.seenPaths.removeAll(keepingCapacity: true)
             self.reconcileScopes.removeAll(keepingCapacity: true)
+            self.failedRoots.removeAll(keepingCapacity: true)
             self.touchedParents.removeAll(keepingCapacity: true)
             self.subtreeRemovalSet.removeAll(keepingCapacity: true)
             self.upsertPaths.removeAll(keepingCapacity: true)
             self.upsertAncestors.removeAll(keepingCapacity: true)
-            let reconciled = try await index.applyChanges(
-                upserts: upserts,
-                removeSubtrees: removeSubtrees,
-                removeDescendantsOf: removeDescendantsOf,
-                seenIn: self.usesBatchScan ? self.batchScanID : nil,
-                seenPaths: seenPaths,
-                reconcileSubtrees: reconcileScopes
-            )
-            if !reconciled {
-                self.recordFailure("Scan reconciliation incomplete")
+            do {
+                let reconciled = try await index.applyChanges(
+                    upserts: upserts,
+                    removeSubtrees: removeSubtrees,
+                    removeDescendantsOf: removeDescendantsOf,
+                    seenIn: self.usesBatchScan ? self.batchScanID : nil,
+                    seenPaths: seenPaths,
+                    reconcileSubtrees: reconcileScopes,
+                    invalidateScanStateRoots: invalidateRoots
+                )
+                if !reconciled {
+                    for scope in reconcileScopes {
+                        self.recordFailure("Scan reconciliation incomplete", root: scope.root)
+                    }
+                    await self.invalidateIncompleteState(in: index)
+                }
+            } catch {
+                self.failedRoots.formUnion(invalidateRoots)
+                throw error
             }
         }
 

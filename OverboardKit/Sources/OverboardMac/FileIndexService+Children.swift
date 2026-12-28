@@ -30,7 +30,7 @@ nonisolated extension FileMetadataScanner {
         let listing = BulkDirectoryWalker().list(path: directory.path)
         if let error = listing.error {
             state.hadFailure = true
-            buffer.recordFailure("\(directory.path): \(error.message)")
+            buffer.recordFailure("\(directory.path): \(error.message)", root: root.path)
         }
         for metadata in listing.entries {
             try Task.checkCancellation()
