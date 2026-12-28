@@ -164,4 +164,41 @@ struct FileNameIndexTests {
         #expect(try await index.search("report").count == 1)
         #expect(try await index.search("stale").isEmpty)
     }
+
+    @Test func applyChangesBatchesMutationsAndIdleCheckpointTruncatesWAL() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("files.sqlite")
+        let index = try FileNameIndex(url: url)
+
+        try await index.upsert([
+            self.entry("/fixture/replaced"),
+            self.entry("/fixture/replaced/old-child.txt"),
+            self.entry("/fixture/deleted/gone.txt"),
+            self.entry("/fixture/kept.txt"),
+        ])
+        try await index.applyChanges(
+            upserts: [
+                self.entry("/fixture/replaced", availability: .cloud),
+                self.entry("/fixture/added.txt"),
+            ],
+            removeSubtrees: ["/fixture/deleted"],
+            removeDescendantsOf: ["/fixture/replaced"]
+        )
+
+        #expect(try await index.search("old-child").isEmpty)
+        #expect(try await index.search("gone").isEmpty)
+        #expect(try await index.search("added").count == 1)
+        #expect(try await index.search("kept").count == 1)
+        #expect(try await index.search("replaced").count == 1)
+
+        try await index.checkpointIfNeededWhenIdle()
+        let walBytes = (try? FileManager.default.attributesOfItem(
+            atPath: url.path + "-wal"
+        )[.size] as? NSNumber)?.int64Value ?? 0
+        #expect(walBytes == 0)
+        // A second idle checkpoint with no new writes is a no-op.
+        try await index.checkpointIfNeededWhenIdle()
+    }
 }

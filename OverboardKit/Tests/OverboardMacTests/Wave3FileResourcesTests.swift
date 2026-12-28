@@ -67,14 +67,14 @@ struct Wave3FileResourcesTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let service = try FileIndexService(index: FileNameIndex(), roots: [root], exclusions: [])
         service.activeRoots = [root]
-        let first = root.appendingPathComponent("z-first.txt").path
+        let first = root.appendingPathComponent("z-first/item.txt").path
         service.enqueueChange(first)
-        for offset in 0 ..< 100 {
-            service.enqueueChange(root.appendingPathComponent("a-\(offset).txt").path)
+        for offset in 0 ..< 600 {
+            service.enqueueChange(root.appendingPathComponent("folder-\(offset)/a.txt").path)
         }
         service.enqueueChange(first)
         let batch = service.consumeDirtyChanges()
-        #expect(batch.count == 32)
+        #expect(batch.count == FileIndexService.maxChangesPerPass)
         #expect(batch.first?.path.path == first)
         #expect(!batch.contains(where: { $0.path.path == root.path }))
         for offset in 0 ..< 1000 {

@@ -6,6 +6,8 @@ import OverboardCore
 extension FileIndexService {
     func scheduleRefresh(delay: Duration = .seconds(3)) {
         guard !self.isIndexing, !self.isStopped, self.refreshTask == nil else { return }
+        self.idleCheckpointTask?.cancel()
+        self.idleCheckpointTask = nil
         self.scheduledRefreshDelay = delay
         let lifecycle = self.lifecycleGeneration
         self.refreshTask = Task {
@@ -43,10 +45,7 @@ extension FileIndexService {
                 }
             }
         }
-        for directory in directories {
-            guard !Task.isCancelled, await self.refreshDirectory(directory, index: index) else { return }
-        }
-        guard !Task.isCancelled else { return }
+        guard await self.refreshDirectories(directories, index: index), !Task.isCancelled else { return }
         let fileCount = await (try? index.count()) ?? self.fileCount
         guard !Task.isCancelled, self.lifecycleGeneration == lifecycle, !self.isStopped else { return }
         self.fileCount = fileCount
@@ -55,18 +54,16 @@ extension FileIndexService {
         completed = true
     }
 
-    /// Scans one dirty directory under whichever active root claims it.
-    /// Returns `true` to keep processing the remaining directories — whether
-    /// this one was skipped (no root claims it) or scanned successfully —
-    /// and `false` to abort the whole refresh, matching the original
-    /// early-return behavior when the worker is cancelled or throws.
-    private func refreshDirectory(_ change: FileIndexChange, index: FileNameIndex) async -> Bool {
+    /// Refreshes one consumed batch of dirty changes in a single utility task
+    /// so entry and shallow-children mutations land in batched SQLite
+    /// transactions rather than one transaction per file.
+    private func refreshDirectories(_ changes: [FileIndexChange], index: FileNameIndex) async -> Bool {
         let roots = self.activeRoots
         let exclusions = self.activeExclusions
-        let refresh = self.operations.refresh
+        let refreshBatch = self.operations.refreshBatch
         let worker = Task.detached(priority: .utility) {
-            try await refresh(FileIndexRefreshRequest(
-                path: change.path, roots: roots, exclusions: exclusions, index: index, scope: change.scope
+            try await refreshBatch(FileIndexBatchRefreshRequest(
+                changes: changes, roots: roots, exclusions: exclusions, index: index
             ))
         }
         do {

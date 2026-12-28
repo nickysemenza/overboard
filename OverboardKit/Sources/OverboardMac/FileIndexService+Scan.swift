@@ -37,7 +37,7 @@ public nonisolated enum FileMetadataScanner {
         metadata.isDirectory && classifier.isPackage(name: metadata.name, finderFlags: metadata.finderFlags)
     }
 
-    private static func hasPackageAncestor(_ path: String, root: String, classifier: PackageClassifier) -> Bool {
+    static func hasPackageAncestor(_ path: String, root: String, classifier: PackageClassifier) -> Bool {
         var parent = (path as NSString).deletingLastPathComponent
         while parent != root, parent.hasPrefix(root + "/") {
             if let metadata = try? BulkDirectoryWalker.stat(path: parent), self.isPackage(
@@ -58,53 +58,18 @@ public nonisolated enum FileMetadataScanner {
         index: FileNameIndex,
         scope: FileIndexRefreshScope = .subtree
     ) async throws -> [String] {
-        try Task.checkCancellation()
-        let canonicalRoots = roots.map(self.canonicalURL)
-        // Resolve aliases in the parent, but leave the final component intact
-        // so a symlink event cannot turn into an update of its target.
-        let configuredRoot = zip(roots, canonicalRoots).first { $0.0.standardized.path == url.standardized.path }?.1
-        let url = configuredRoot ?? self.canonicalURL(url.deletingLastPathComponent())
-            .appendingPathComponent(url.lastPathComponent, isDirectory: url.hasDirectoryPath)
-        let roots = canonicalRoots
-        let classifier = PackageClassifier()
-        guard let root = self.owner(of: url, roots: roots, exclusions: exclusions),
-              !self.hasPackageAncestor(url.path, root: root.path, classifier: classifier),
-              let metadata = try self.statOrNil(url.path), !metadata.isSymbolicLink
-        else {
-            try await index.remove(under: url.path)
-            return []
-        }
-        let isPackage = self.isPackage(metadata, classifier: classifier)
-        if metadata.isDirectory, !isPackage {
-            switch scope {
-            case .entry:
-                if url.path == root.path {
-                    return []
-                }
-            case .children:
-                return try await self.refreshChildren(
-                    url,
-                    root: root,
-                    roots: roots,
-                    exclusions: exclusions,
-                    index: index
-                )
-            case .subtree:
-                return try await self.scan(root: root, exclusions: exclusions, generation: UUID().uuidString,
-                                           index: index, under: url, roots: roots)
-            }
-        }
-        if isPackage || !metadata.isDirectory {
-            try await index.removeDescendants(under: url.path)
-        }
-        try Task.checkCancellation()
-        let identity = EntryIdentity(root: root, generation: UUID().uuidString)
-        try await index.upsert([self.entry(path: url.path, metadata: metadata, identity: identity)])
-        return []
+        try await self.refreshBatch(
+            [FileIndexChange(path: url, scope: scope)],
+            roots: roots,
+            exclusions: exclusions,
+            index: index
+        )
     }
 
+    static let scanBatchSize = 2000
+
     /// Metadata for `path`, or nil when it no longer exists.
-    private static func statOrNil(_ path: String) throws -> BulkEntry? {
+    static func statOrNil(_ path: String) throws -> BulkEntry? {
         do {
             return try BulkDirectoryWalker.stat(path: path)
         } catch where [ENOENT, ENOTDIR].contains(error.code) {
@@ -257,7 +222,7 @@ public nonisolated enum FileMetadataScanner {
                     pending.append(path)
                 }
                 accumulator.batch.append(self.entry(path: path, metadata: metadata, identity: context.identity))
-                if accumulator.batch.count >= 400 {
+                if accumulator.batch.count >= Self.scanBatchSize {
                     try await context.index.upsert(accumulator.batch, seenIn: context.identity.generation)
                     accumulator.batch.removeAll(keepingCapacity: true)
                 }

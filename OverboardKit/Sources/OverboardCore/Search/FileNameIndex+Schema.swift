@@ -8,15 +8,15 @@ extension FileNameIndex {
         // search overlapping a settings-pane count without idling more caches.
         configuration.maximumReaderCount = 2
         configuration.prepareDatabase { db in
-            // A full scan records every path in `temp.file_scan_seen`
-            // (~300K rows for a large home folder). In memory those pages sit
-            // in SQLite's page cache for the life of the connection; on disk
-            // they spill to a temp file the OS reclaims.
+            // Keep large SQLite sorts and VACUUM temp files out of resident RAM.
             try db.execute(sql: "PRAGMA temp_store = FILE")
-            // 2 MB per connection instead of SQLite's 8 MB default, plus a
-            // small cap on the temp pager that holds `file_scan_seen`.
+            // 2 MB per connection instead of SQLite's 8 MB default.
             try db.execute(sql: "PRAGMA cache_size = -2000")
-            try db.execute(sql: "PRAGMA temp.cache_size = -500")
+            // Allow up to 16 MB of WAL frames before auto-checkpointing so
+            // overlapping B-tree and FTS5 pages coalesce across a burst
+            // instead of flushing to the main DB every 4 MB; idle checkpoints
+            // truncate the WAL back to zero once the burst settles.
+            try db.execute(sql: "PRAGMA wal_autocheckpoint = 4000")
         }
         if let url {
             return try DatabasePool(path: url.path, configuration: configuration)
@@ -51,10 +51,6 @@ extension FileNameIndex {
         CREATE VIRTUAL TABLE IF NOT EXISTS file_fts USING fts5(
             foldedName, foldedPath, content='file_entry', content_rowid='rowid', tokenize='trigram'
         );
-        CREATE TEMP TABLE IF NOT EXISTS file_scan_seen (
-            scanID TEXT NOT NULL, path TEXT NOT NULL,
-            PRIMARY KEY (scanID, path)
-        ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS scan_state (
             root TEXT PRIMARY KEY NOT NULL, deviceUUID TEXT NOT NULL,
             eventID INTEGER NOT NULL, configHash TEXT NOT NULL,
