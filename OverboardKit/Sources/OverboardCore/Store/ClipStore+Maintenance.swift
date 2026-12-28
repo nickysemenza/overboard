@@ -172,25 +172,23 @@ public extension ClipStore {
     }
 
     /// Reclaims orphaned blob files, reports representations with missing blobs,
-    /// and compacts the database. Safe to run repeatedly (idempotent). Meant for
-    /// startup + a daily timer; complements `purge`, which only reclaims blobs
-    /// of items it deletes and can't see files left by a failed write.
+    /// and compacts the database when freelist bloat reaches 10% (or when
+    /// `forceCompact` is requested). Safe to run repeatedly (idempotent).
     @discardableResult
-    func maintenanceSweep() async throws -> SweepResult {
+    func maintenanceSweep(forceCompact: Bool = false) async throws -> SweepResult {
         let result = try await self.reconcileOrphanBlobs()
 
-        // Reclaim page space from purged rows; best-effort. The VACUUM touches no
-        // blob files, so releasing the actor here is safe.
-        // `item` has a TEXT primary key, so its rowid is the implicit one with no
-        // stable INTEGER PRIMARY KEY alias. The current SQLite preserves those
-        // rowids across VACUUM (verified), keeping the external-content item_fts
-        // index consistent — but the docs only promise VACUUM *may* preserve them.
-        // The 'rebuild' re-derives item_fts from the table afterwards as cheap
-        // insurance: were a future SQLite to renumber the rowids, search would
-        // otherwise silently join terms to the wrong clip. Bounded history keeps
-        // the rebuild negligible next to the VACUUM it follows.
+        // Reclaim page space from purged rows only when the DB actually has
+        // meaningful freelist bloat instead of rewriting the whole DB daily.
+        // `item` has a TEXT primary key, so its rowid is the implicit one with
+        // no stable INTEGER PRIMARY KEY alias. Rebuilding `item_fts` after
+        // VACUUM guards against SQLite renumbering rowids across compaction.
         try? await self.dbWriter.writeWithoutTransaction { db in
             try db.execute(sql: "PRAGMA optimize")
+            let pageCount = try Int.fetchOne(db, sql: "PRAGMA page_count") ?? 0
+            let freelistCount = try Int.fetchOne(db, sql: "PRAGMA freelist_count") ?? 0
+            let bloated = freelistCount > 0 && (pageCount < 256 || freelistCount * 10 >= pageCount)
+            guard forceCompact || bloated else { return }
             try db.execute(sql: "VACUUM")
             try db.execute(sql: "INSERT INTO item_fts(item_fts) VALUES('rebuild')")
         }

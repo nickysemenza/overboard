@@ -43,7 +43,9 @@ nonisolated extension FileMetadataScanner {
         // Enumeration/access failures cannot be interpreted as deletions.
         if !state.hadFailure {
             for child in previous where !state.seen.contains(child.path) {
+                try Task.checkCancellation()
                 buffer.recordSubtreeRemoval(child.path)
+                try await buffer.flushIfFull(to: context.index)
             }
         }
     }
@@ -67,19 +69,17 @@ nonisolated extension FileMetadataScanner {
         state.seen.insert(canonicalPath)
         if metadata.isDirectory, !self.isPackage(metadata, classifier: context.batch.classifier) {
             if context.known[canonicalPath]?.isDirectory != true {
-                try await buffer.flush(to: context.batch.index)
-                let failures = try await self.scan(
+                let hadFailure = try await self.walkSubtreeIntoBuffer(
+                    directory: URL(fileURLWithPath: canonicalPath, isDirectory: true),
                     root: context.root,
-                    exclusions: context.batch.exclusions,
-                    generation: context.identity.generation,
-                    index: context.batch.index,
-                    under: URL(fileURLWithPath: path, isDirectory: true),
-                    roots: context.batch.canonicalRoots
+                    metadata: metadata,
+                    context: context.batch,
+                    buffer: buffer
                 )
-                for failure in failures {
+                if hadFailure {
                     state.hadFailure = true
-                    buffer.recordFailure(failure)
                 }
+                return
             }
         } else if context.known[canonicalPath]?.isDirectory == true {
             buffer.recordDescendantRemoval(canonicalPath)

@@ -156,7 +156,12 @@ public nonisolated enum FileMetadataScanner {
             try Task.checkCancellation()
             // Never erase known cloud/permission-denied entries after a partial scan.
             if accumulator.failures.isEmpty {
-                try await index.finishScan(root: root.path, generation: generation, under: directory?.path)
+                let reconciled = try await index.finishScan(
+                    root: root.path, generation: generation, under: directory?.path
+                )
+                if !reconciled {
+                    accumulator.failures.append("\(scope.path): Scan reconciliation incomplete")
+                }
             } else {
                 try await index.discardScan(generation)
             }

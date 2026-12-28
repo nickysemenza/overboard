@@ -201,4 +201,23 @@ struct FileNameIndexTests {
         // A second idle checkpoint with no new writes is a no-op.
         try await index.checkpointIfNeededWhenIdle()
     }
+
+    @Test func retainRootsTransfersExistingEntriesToNewNestedRoot() async throws {
+        let index = try FileNameIndex()
+        let nestedPath = "/fixture/nested/report.txt"
+        let outerPath = "/fixture/outer.txt"
+        try await index.upsert([
+            IndexedFile(path: outerPath, name: "outer.txt", root: "/fixture", generation: "g1"),
+            IndexedFile(path: nestedPath, name: "report.txt", root: "/fixture", generation: "g1"),
+        ])
+
+        // Adding a nested root beneath `/fixture` transfers ownership of
+        // existing rows inside it so subsequent scans reconcile the new root.
+        try await index.retainRoots(["/fixture", "/fixture/nested"])
+        try await index.beginScan("g2")
+        try await index.finishScan(root: "/fixture/nested", generation: "g2")
+
+        #expect(try await index.search("report.txt").isEmpty)
+        #expect(try await index.search("outer.txt").count == 1)
+    }
 }

@@ -26,7 +26,7 @@ extension FileIndexService {
         self.pendingLossSince = nil
         let lifecycle = self.lifecycleGeneration
         self.isIndexing = true
-        var completed = false
+        var progressClean = false
         defer {
             if self.lifecycleGeneration == lifecycle, !self.isStopped {
                 self.isIndexing = false
@@ -35,29 +35,34 @@ extension FileIndexService {
                 if !Task.isCancelled, !self.dirtyPaths.isEmpty {
                     self.scheduleFollowUpRefresh(delay: .seconds(1))
                 }
-                if completed {
-                    self.checkpointProgressIfIdle()
-                } else {
+                if !progressClean {
                     // `consumeDirtyChanges` already removed these paths, so an
-                    // aborted pass has silently dropped work. Never record
-                    // progress past it; a replay on next launch re-finds it.
+                    // aborted pass or per-path failure has unindexed work.
+                    // Never advance `scan_state` past it; replay on next launch
+                    // re-finds it once permissions or transient errors clear.
                     self.isProgressBlocked = true
                 }
+                self.checkpointProgressIfIdle()
             }
         }
-        guard await self.refreshDirectories(directories, index: index), !Task.isCancelled else { return }
+        let outcome = await self.refreshDirectories(directories, index: index)
+        guard outcome != .aborted, !Task.isCancelled else { return }
         let fileCount = await (try? index.count()) ?? self.fileCount
         guard !Task.isCancelled, self.lifecycleGeneration == lifecycle, !self.isStopped else { return }
         self.fileCount = fileCount
         self.status = Self.statusMessage(fileCount: self.fileCount, hasIssues: !self.issues.isEmpty)
         self.onChange()
-        completed = true
+        progressClean = outcome == .succeeded
+    }
+
+    private enum RefreshOutcome {
+        case succeeded, completedWithFailures, aborted
     }
 
     /// Refreshes one consumed batch of dirty changes in a single utility task
-    /// so entry and shallow-children mutations land in batched SQLite
-    /// transactions rather than one transaction per file.
-    private func refreshDirectories(_ changes: [FileIndexChange], index: FileNameIndex) async -> Bool {
+    /// so entry, shallow-children, and sibling-subtree mutations land in
+    /// batched SQLite transactions rather than one transaction per file/folder.
+    private func refreshDirectories(_ changes: [FileIndexChange], index: FileNameIndex) async -> RefreshOutcome {
         let roots = self.activeRoots
         let exclusions = self.activeExclusions
         let refreshBatch = self.operations.refreshBatch
@@ -70,11 +75,11 @@ extension FileIndexService {
             let failures = try await withTaskCancellationHandler { try await worker.value } onCancel: {
                 worker.cancel()
             }
-            guard !Task.isCancelled else { return false }
+            guard !Task.isCancelled else { return .aborted }
             self.issues = Array((self.issues + failures).suffix(12))
-            return true
+            return failures.isEmpty ? .succeeded : .completedWithFailures
         } catch {
-            return false
+            return .aborted
         }
     }
 
