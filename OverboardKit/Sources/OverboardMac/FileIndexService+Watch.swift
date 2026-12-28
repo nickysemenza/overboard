@@ -36,17 +36,18 @@ extension FileIndexService {
                     self.scheduleFollowUpRefresh(delay: .seconds(1))
                 }
                 if !progressClean {
-                    // `consumeDirtyChanges` already removed these paths, so an
-                    // aborted pass or per-path failure has unindexed work.
-                    // Never advance `scan_state` past it; replay on next launch
-                    // re-finds it once permissions or transient errors clear.
+                    // Never advance `scan_state` past aborted or failed paths.
                     self.isProgressBlocked = true
                 }
                 self.checkpointProgressIfIdle()
             }
         }
         let outcome = await self.refreshDirectories(directories, index: index)
-        guard outcome != .aborted, !Task.isCancelled else { return }
+        guard !Task.isCancelled else { return }
+        if outcome != .succeeded {
+            await self.invalidateProgress(for: directories, fallbackToAll: outcome == .aborted, index: index)
+            guard outcome != .aborted else { return }
+        }
         let fileCount = await (try? index.count()) ?? self.fileCount
         guard !Task.isCancelled, self.lifecycleGeneration == lifecycle, !self.isStopped else { return }
         self.fileCount = fileCount

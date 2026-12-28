@@ -108,16 +108,36 @@ struct MaintenanceSweepTests {
         let store = ClipStore(dbWriter: pool, blobs: blobs)
 
         _ = try await store.ingest(self.textSnapshot("clean clip"))
-        let dbURL = dir.appendingPathComponent("overboard.sqlite")
-        let walURL = URL(fileURLWithPath: dbURL.path + "-wal")
-        let walBefore = (try? FileManager.default.attributesOfItem(atPath: walURL.path)[.size] as? NSNumber)?
-            .int64Value ?? 0
-        #expect(walBefore > 0)
+        let traced = TracedSQL()
+        try await pool.writeWithoutTransaction { db in
+            db.trace { event in
+                if case let .statement(statement) = event {
+                    traced.record(statement.sql)
+                }
+            }
+        }
+
         _ = try await store.maintenanceSweep()
-        // A VACUUM truncates the WAL to 0; skipping it leaves the clean WAL intact.
-        let walAfter = (try? FileManager.default.attributesOfItem(atPath: walURL.path)[.size] as? NSNumber)?
-            .int64Value ?? 0
-        #expect(walAfter >= walBefore)
+        #expect(!traced.didRunVacuum())
         #expect(try await store.search("clean clip").count == 1)
+
+        _ = try await store.maintenanceSweep(forceCompact: true)
+        #expect(traced.didRunVacuum())
+        #expect(try await store.search("clean clip").count == 1)
+    }
+}
+
+private final class TracedSQL: @unchecked Sendable {
+    private let lock = NSLock()
+    private var statements: [String] = []
+
+    func record(_ sql: String) {
+        self.lock.withLock { self.statements.append(sql) }
+    }
+
+    func didRunVacuum() -> Bool {
+        self.lock.withLock {
+            self.statements.contains { $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "VACUUM" }
+        }
     }
 }

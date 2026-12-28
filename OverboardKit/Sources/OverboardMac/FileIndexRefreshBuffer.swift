@@ -117,10 +117,14 @@ nonisolated extension FileMetadataScanner {
             self.walkedScopes.removeAll(keepingCapacity: true)
         }
 
-        func prunePendingUpserts(under path: String) {
+        func prunePendingUpserts(under path: String, ownedBy root: String? = nil) {
             let normalized = Self.precomposed(path)
+            let normalizedRoot = root.map(Self.precomposed)
             guard self.upsertPaths.contains(normalized) || self.upsertAncestors.contains(normalized) else { return }
             self.upserts.removeAll { file in
+                if let normalizedRoot, file.root != normalizedRoot {
+                    return false
+                }
                 guard Self.isEqualOrDescendant(file.path, of: normalized) else { return false }
                 self.upsertPaths.remove(file.path)
                 return true

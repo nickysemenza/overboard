@@ -67,17 +67,61 @@ nonisolated extension FileMetadataScanner {
             buffer.recordSubtreeRemoval(url.path)
             return
         }
-        let isPackage = self.isPackage(metadata, classifier: context.classifier)
-        if metadata.isDirectory, !isPackage {
+        guard let target = try self.resolveCanonicalTarget(
+            url: url, root: root, metadata: metadata, context: context, buffer: buffer
+        ) else { return }
+        let isPackage = self.isPackage(target.metadata, classifier: context.classifier)
+        if target.metadata.isDirectory, !isPackage {
             try await self.refreshDirectoryChange(
-                FileIndexChange(path: url, scope: change.scope),
-                root: root, metadata: metadata, context: context, buffer: buffer
+                FileIndexChange(path: target.url, scope: change.scope),
+                root: target.root, metadata: target.metadata, context: context, buffer: buffer
             )
             return
         }
-        buffer.recordDescendantRemoval(url.path)
-        let identity = context.identity(for: root)
-        buffer.recordUpsert(self.entry(path: url.path, metadata: metadata, identity: identity))
+        buffer.recordDescendantRemoval(target.url.path)
+        let identity = context.identity(for: target.root)
+        buffer.recordUpsert(self.entry(path: target.url.path, metadata: target.metadata, identity: identity))
+    }
+
+    private struct ResolvedRefreshTarget {
+        let url: URL
+        let root: URL
+        let metadata: BulkEntry
+    }
+
+    /// Resolves the actual on-disk spelling after the symlink check so a
+    /// case-only rename on case-insensitive APFS drops the obsolete spelling
+    /// instead of indexing duplicate subtrees under both spellings.
+    private static func resolveCanonicalTarget(
+        url: URL,
+        root: URL,
+        metadata: BulkEntry,
+        context: RefreshBatchContext,
+        buffer: RefreshMutationBuffer
+    ) throws -> ResolvedRefreshTarget? {
+        let targetURL = Self.canonicalURL(url)
+        guard targetURL.path != url.path else {
+            return ResolvedRefreshTarget(url: url, root: root, metadata: metadata)
+        }
+        buffer.recordSubtreeRemoval(url.path)
+        guard let resolvedRoot = context.policy.owner(of: targetURL),
+              !self.hasPackageAncestor(targetURL.path, root: resolvedRoot.path, classifier: context.classifier)
+        else {
+            buffer.recordSubtreeRemoval(targetURL.path)
+            return nil
+        }
+        do {
+            guard let resolvedMetadata = try self.statOrNil(targetURL.path),
+                  !resolvedMetadata.isSymbolicLink
+            else {
+                buffer.recordSubtreeRemoval(targetURL.path)
+                return nil
+            }
+            return ResolvedRefreshTarget(url: targetURL, root: resolvedRoot, metadata: resolvedMetadata)
+        } catch let error as BulkDirectoryError {
+            buffer.recordFailure("\(targetURL.path): \(error.message)")
+            return nil
+        }
     }
 
     private static func refreshDirectoryChange(
@@ -130,48 +174,70 @@ nonisolated extension FileMetadataScanner {
         context: RefreshBatchContext,
         buffer: RefreshMutationBuffer
     ) async throws -> Bool {
+        let walker = BulkDirectoryWalker()
+        let rootListing = walker.list(path: directory.path)
+        if let error = rootListing.error {
+            // Do not insert an unreadable newly discovered directory into
+            // `file_entry`, so a later `.children` replay still recurses into it.
+            buffer.recordFailure("\(directory.path): \(error.message)")
+            return true
+        }
         if buffer.overlapsWalkedScope(directory.path) {
             try await buffer.rotateBatchScan(index: context.index)
         } else if buffer.hasRemovalsOverlapping(subtree: directory.path) {
             try await buffer.flush(to: context.index)
         }
-        buffer.prunePendingUpserts(under: directory.path)
+        buffer.prunePendingUpserts(under: directory.path, ownedBy: root.path)
         buffer.recordWalkedScope(directory.path)
         let identity = context.identity(for: root)
         buffer.recordSubtreeUpsert(self.entry(path: directory.path, metadata: metadata, identity: identity))
 
-        var budget = FileIndexScanBudget()
-        let walker = BulkDirectoryWalker()
-        var pending = [directory.path]
+        var walk = SubtreeWalk(root: root, identity: identity, context: context, buffer: buffer)
         var hadFailure = false
-        while let current = pending.popLast() {
+        try await walk.collect(rootListing.entries, in: directory.path)
+        while let current = walk.pending.popLast() {
             try Task.checkCancellation()
             let listing = walker.list(path: current)
             if let error = listing.error {
                 hadFailure = true
                 buffer.recordFailure("\(current): \(error.message)")
             }
-            for entry in listing.entries {
-                try Task.checkCancellation()
-                try await budget.yieldIfNeeded()
-                guard self.isIndexable(entry) else { continue }
-                let name = entry.name.utf8.allSatisfy { $0 < 0x80 }
-                    ? entry.name
-                    : entry.name.precomposedStringWithCanonicalMapping
-                let path = self.join(current, name)
-                guard context.policy.ownsChild(
-                    name: name, path: path, inDirectory: current, ownedBy: root.path
-                ) else { continue }
-                if entry.isDirectory, !self.isPackage(entry, classifier: context.classifier) {
-                    pending.append(path)
-                }
-                buffer.recordSubtreeUpsert(self.entry(path: path, metadata: entry, identity: identity))
-                try await buffer.flushIfFull(to: context.index)
-            }
+            try await walk.collect(listing.entries, in: current)
         }
         if !hadFailure {
             buffer.recordReconcileScope(FileIndexReconcileScope(root: root.path, path: directory.path))
         }
         return hadFailure
+    }
+
+    private struct SubtreeWalk {
+        let root: URL
+        let identity: EntryIdentity
+        let context: RefreshBatchContext
+        let buffer: RefreshMutationBuffer
+        var pending: [String] = []
+        var budget = FileIndexScanBudget()
+
+        mutating func collect(_ entries: [BulkEntry], in directory: String) async throws {
+            for entry in entries {
+                try Task.checkCancellation()
+                try await self.budget.yieldIfNeeded()
+                guard FileMetadataScanner.isIndexable(entry) else { continue }
+                let name = entry.name.utf8.allSatisfy { $0 < 0x80 }
+                    ? entry.name
+                    : entry.name.precomposedStringWithCanonicalMapping
+                let path = FileMetadataScanner.join(directory, name)
+                guard self.context.policy.ownsChild(
+                    name: name, path: path, inDirectory: directory, ownedBy: self.root.path
+                ) else { continue }
+                if entry.isDirectory, !FileMetadataScanner.isPackage(entry, classifier: self.context.classifier) {
+                    self.pending.append(path)
+                }
+                self.buffer.recordSubtreeUpsert(
+                    FileMetadataScanner.entry(path: path, metadata: entry, identity: self.identity)
+                )
+                try await self.buffer.flushIfFull(to: self.context.index)
+            }
+        }
     }
 }

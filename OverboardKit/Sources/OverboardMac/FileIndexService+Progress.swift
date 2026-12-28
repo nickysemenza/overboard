@@ -84,6 +84,30 @@ extension FileIndexService {
         self.pendingHistoryStreams = 0
     }
 
+    /// Drops saved `scan_state` for roots affected by a failed or aborted
+    /// refresh so the next launch runs a full scan instead of replaying a
+    /// shallow `.children` diff that could skip unreadable subdirectories.
+    func invalidateProgress(for changes: [FileIndexChange], fallbackToAll: Bool, index: FileNameIndex) async {
+        let roots: [URL]
+        if fallbackToAll {
+            roots = self.activeRoots
+        } else {
+            var seen = Set<String>()
+            var matched: [URL] = []
+            for change in changes {
+                let url = FileMetadataScanner.canonicalURL(change.path.deletingLastPathComponent())
+                    .appendingPathComponent(change.path.lastPathComponent, isDirectory: change.path.hasDirectoryPath)
+                if let owner = self.pathPolicy.owner(of: url), seen.insert(owner.path).inserted {
+                    matched.append(owner)
+                }
+            }
+            roots = matched.isEmpty ? self.activeRoots : matched
+        }
+        for root in roots {
+            try? await index.clearScanState(root: root.path)
+        }
+    }
+
     /// Whether the index is idle for WAL truncation (even if progress is blocked).
     private var isIdleForWALMaintenance: Bool {
         !self.isIndexing && self.refreshTask == nil && self.dirtyPaths.isEmpty && self.index != nil

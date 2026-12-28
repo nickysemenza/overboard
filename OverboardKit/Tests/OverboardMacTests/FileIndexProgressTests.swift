@@ -198,12 +198,53 @@ struct FileIndexProgressTests {
         #expect(try await index.search("sibling.txt").map(\.id).contains("file:" + sibling.path))
         #expect(!service.issues.isEmpty)
         #expect(service.isProgressBlocked)
+        #expect(try await index.scanStates().isEmpty)
 
         service.lastCheckpoint = nil
         service.checkpointProgressIfIdle()
         try await Task.sleep(for: .milliseconds(100))
-        let afterEventID = try #require(try await index.scanStates().first?.eventID)
-        #expect(afterEventID == initialEventID)
+        #expect(try await index.scanStates().isEmpty)
+        _ = initialEventID
+    }
+
+    @Test func failedDirectoryDiscoveryRecoversOnChildrenReplayAndRelaunch() async throws {
+        let root = try self.root()
+        let locked = root.appendingPathComponent("locked", isDirectory: true)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: locked.path)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let index = try FileNameIndex(url: directory.appendingPathComponent("files.sqlite"))
+
+        let service = FileIndexService(index: index, roots: [root], exclusions: [])
+        service.start()
+        defer { service.stop() }
+        await service.scanTask?.value
+        #expect(try await index.scanStates().map(\.root) == [root.path])
+
+        // Create a newly discovered directory that is unreadable when `.children` runs.
+        try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true)
+        let buried = locked.appendingPathComponent("buriedfile.txt")
+        try Data("secret".utf8).write(to: buried)
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: locked.path)
+
+        service.enqueueChange(root.path, scope: .children)
+        service.scheduleRefresh(delay: .zero)
+        await service.refreshTask?.value
+        #expect(service.isProgressBlocked)
+        #expect(try await index.scanStates().isEmpty)
+        #expect(try await index.search("buriedfile.txt").isEmpty)
+
+        // Restore permissions: an in-session `.children` replay now recurses
+        // into `locked` because the failed walk didn't mark it as known.
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: locked.path)
+        service.enqueueChange(root.path, scope: .children)
+        service.scheduleRefresh(delay: .zero)
+        await service.refreshTask?.value
+        #expect(try await index.search("buriedfile.txt").map(\.id).contains("file:" + buried.path))
     }
 }
 
