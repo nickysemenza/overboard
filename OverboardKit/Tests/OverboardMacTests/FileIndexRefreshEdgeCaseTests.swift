@@ -163,4 +163,81 @@ struct FileIndexRefreshEdgeCaseTests {
         await relaunched.scanTask?.value
         #expect(try await index.search("buried.txt").map(\.id).contains("file:" + buried.path))
     }
+
+    @Test func cancellationAfterChunkedFlushBeforeFinalFlushClearsScanState() async throws {
+        let root = try self.fixture()
+        let big = root.appendingPathComponent("big", isDirectory: true)
+        try FileManager.default.createDirectory(at: big, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for offset in 0 ..< 2005 {
+            FileManager.default.createFile(atPath: big.appendingPathComponent("f-\(offset).txt").path, contents: nil)
+        }
+        let dbDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dbDir) }
+        let index = try FileNameIndex(url: dbDir.appendingPathComponent("files.sqlite"))
+        try await index.saveScanState(FileIndexScanState(
+            root: root.path, deviceUUID: "DEV", eventID: 10, configHash: "cfg"
+        ))
+
+        let task = Task {
+            try await FileMetadataScanner.refreshBatch(
+                [FileIndexChange(path: root, scope: .children)],
+                roots: [root],
+                exclusions: [],
+                index: index
+            )
+        }
+        // Wait until the first 2000-entry chunk lands, then cancel before final flush.
+        let deadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < deadline {
+            if try await index.count() >= 2000 {
+                task.cancel()
+                break
+            }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        _ = try? await task.value
+        let count = try await index.count()
+        if count < 2006 {
+            #expect(try await index.scanStates().isEmpty)
+        }
+    }
+
+    @Test func cancellationDuringRootSubtreeScanClearsScanState() async throws {
+        let root = try self.fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        for offset in 0 ..< 2500 {
+            FileManager.default.createFile(atPath: root.appendingPathComponent("r-\(offset).txt").path, contents: nil)
+        }
+        let dbDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dbDir) }
+        let index = try FileNameIndex(url: dbDir.appendingPathComponent("files.sqlite"))
+        try await index.saveScanState(FileIndexScanState(
+            root: root.path, deviceUUID: "DEV", eventID: 10, configHash: "cfg"
+        ))
+
+        let task = Task {
+            try await FileMetadataScanner.refreshBatch(
+                [FileIndexChange(path: root, scope: .subtree)],
+                roots: [root],
+                exclusions: [],
+                index: index
+            )
+        }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < deadline {
+            if try await index.count() >= 2000 {
+                task.cancel()
+                break
+            }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        _ = try? await task.value
+        let count = try await index.count()
+        if count < 2500 {
+            #expect(try await index.scanStates().isEmpty)
+        }
+    }
 }

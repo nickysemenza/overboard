@@ -155,6 +155,7 @@ nonisolated extension FileMetadataScanner {
                 if !buffer.isEmpty {
                     try await buffer.flush(to: context.index)
                 }
+                buffer.markIncompleteSubtreeFlush(root: root.path)
                 let failures = try await self.scan(
                     root: root, exclusions: context.exclusions, generation: UUID().uuidString,
                     index: context.index, under: url, roots: context.canonicalRoots
@@ -213,7 +214,6 @@ nonisolated extension FileMetadataScanner {
             try await walk.collect(listing.entries, in: current)
         }
         if !hadFailure {
-            buffer.markSubtreeWalkCompleted(root: root.path)
             buffer.recordReconcileScope(FileIndexReconcileScope(root: root.path, path: directory.path))
         }
         return hadFailure

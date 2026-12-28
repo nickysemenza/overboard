@@ -169,8 +169,8 @@ nonisolated extension FileMetadataScanner {
             }
         }
 
-        func markSubtreeWalkCompleted(root: String) {
-            self.flushedIncompleteSubtreeRoots.remove(Self.precomposed(root))
+        func markIncompleteSubtreeFlush(root: String) {
+            self.flushedIncompleteSubtreeRoots.insert(Self.precomposed(root))
         }
 
         /// Clears `scan_state` in an uncancelled task if a refresh exits early
